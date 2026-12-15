@@ -13,6 +13,7 @@
 #include "nsCSSRuleProcessor.h"
 #include "mozilla/MemoryReporting.h"
 #include "mozilla/dom/Element.h"
+#include "mozilla/dom/ShadowRoot.h"
 #include "mozilla/dom/MediaListBinding.h"
 #include "mozilla/css/NameSpaceRule.h"
 #include "mozilla/css/GroupRule.h"
@@ -132,6 +133,30 @@ int32_t DoCompare(Numeric a, Numeric b)
   return 1;
 }
 
+static bool
+IsRatioComponent(const nsCSSValue& aValue)
+{
+  return aValue.GetUnit() == eCSSUnit_Number ||
+         aValue.GetUnit() == eCSSUnit_Integer;
+}
+
+static bool
+IsRatioValue(const nsCSSValue& aValue)
+{
+  return aValue.GetUnit() == eCSSUnit_Array &&
+         aValue.GetArrayValue()->Count() == 2 &&
+         IsRatioComponent(aValue.GetArrayValue()->Item(0)) &&
+         IsRatioComponent(aValue.GetArrayValue()->Item(1));
+}
+
+static double
+RatioComponentValue(const nsCSSValue& aValue, uint32_t aIndex)
+{
+  const nsCSSValue& v = aValue.GetArrayValue()->Item(aIndex);
+  return v.GetUnit() == eCSSUnit_Integer ? double(v.GetIntValue())
+                                         : double(v.GetFloatValue());
+}
+
 struct MediaQueryTypedCalcLengthResult
 {
   double mValue;
@@ -195,12 +220,18 @@ EvaluateMediaQueryTypedCalcLength(nsPresContext* aPresContext,
 
     case eCSSUnit_Calc_Min:
     case eCSSUnit_Calc_Max:
-    case eCSSUnit_Calc_Clamp: {
+    case eCSSUnit_Calc_Clamp:
+    case eCSSUnit_Calc_Abs:
+    case eCSSUnit_Calc_Sign:
+    case eCSSUnit_Calc_Round_Nearest:
+    case eCSSUnit_Calc_Round_Up:
+    case eCSSUnit_Calc_Round_Down:
+    case eCSSUnit_Calc_Round_ToZero:
+    case eCSSUnit_Calc_Mod:
+    case eCSSUnit_Calc_Rem:
+    case eCSSUnit_Calc_Hypot: {
       nsCSSValue::Array* array = aValue.GetArrayValue();
-      MOZ_ASSERT(aValue.GetUnit() != eCSSUnit_Calc_Clamp ||
-                 array->Count() == 3, "unexpected length");
-      MOZ_ASSERT(aValue.GetUnit() == eCSSUnit_Calc_Clamp ||
-                 array->Count() >= 1, "unexpected length");
+      MOZ_ASSERT(array->Count() >= 1, "unexpected length");
 
       MediaQueryTypedCalcLengthResult result;
       if (!EvaluateMediaQueryTypedCalcLength(aPresContext, array->Item(0),
@@ -222,6 +253,69 @@ EvaluateMediaQueryTypedCalcLength(nsPresContext* aPresContext,
         aResult.mExponent = result.mExponent;
         aResult.mValue = std::max(result.mValue,
                                   std::min(center.mValue, max.mValue));
+        return true;
+      }
+
+      if (aValue.GetUnit() == eCSSUnit_Calc_Abs) {
+        aResult.mExponent = result.mExponent;
+        aResult.mValue = std::abs(result.mValue);
+        return true;
+      }
+
+      if (aValue.GetUnit() == eCSSUnit_Calc_Sign) {
+        aResult.mExponent = 0;
+        aResult.mValue = result.mValue > 0.0 ? 1.0 : (result.mValue < 0.0 ? -1.0 : 0.0);
+        return true;
+      }
+
+      if (aValue.GetUnit() == eCSSUnit_Calc_Round_Nearest ||
+          aValue.GetUnit() == eCSSUnit_Calc_Round_Up ||
+          aValue.GetUnit() == eCSSUnit_Calc_Round_Down ||
+          aValue.GetUnit() == eCSSUnit_Calc_Round_ToZero ||
+          aValue.GetUnit() == eCSSUnit_Calc_Mod ||
+          aValue.GetUnit() == eCSSUnit_Calc_Rem) {
+        MediaQueryTypedCalcLengthResult rhs;
+        if (!EvaluateMediaQueryTypedCalcLength(aPresContext, array->Item(1),
+                                               rhs) ||
+            result.mExponent != rhs.mExponent) {
+          return false;
+        }
+        aResult.mExponent = result.mExponent;
+        if (rhs.mValue == 0.0) {
+          aResult.mValue = std::numeric_limits<double>::quiet_NaN();
+        } else if (aValue.GetUnit() == eCSSUnit_Calc_Mod) {
+          aResult.mValue = result.mValue - std::floor(result.mValue / rhs.mValue) * rhs.mValue;
+        } else if (aValue.GetUnit() == eCSSUnit_Calc_Rem) {
+          aResult.mValue = std::fmod(result.mValue, rhs.mValue);
+        } else {
+          double step = std::abs(rhs.mValue);
+          double q = result.mValue / step;
+          if (aValue.GetUnit() == eCSSUnit_Calc_Round_Up) {
+            aResult.mValue = std::ceil(q) * step;
+          } else if (aValue.GetUnit() == eCSSUnit_Calc_Round_Down) {
+            aResult.mValue = std::floor(q) * step;
+          } else if (aValue.GetUnit() == eCSSUnit_Calc_Round_ToZero) {
+            aResult.mValue = std::trunc(q) * step;
+          } else {
+            aResult.mValue = std::floor(q + 0.5) * step;
+          }
+        }
+        return true;
+      }
+
+      if (aValue.GetUnit() == eCSSUnit_Calc_Hypot) {
+        double sumSq = result.mValue * result.mValue;
+        for (uint32_t i = 1; i < array->Count(); ++i) {
+          MediaQueryTypedCalcLengthResult item;
+          if (!EvaluateMediaQueryTypedCalcLength(aPresContext, array->Item(i),
+                                                 item) ||
+              item.mExponent != result.mExponent) {
+            return false;
+          }
+          sumSq += item.mValue * item.mValue;
+        }
+        aResult.mExponent = result.mExponent;
+        aResult.mValue = std::sqrt(sumSq);
         return true;
       }
 
@@ -348,31 +442,19 @@ nsMediaExpression::Matches(nsPresContext *aPresContext,
       }
       break;
     case nsMediaFeature::eIntRatio:
+    case nsMediaFeature::eFloatRatio:
       {
-        NS_ASSERTION(actual.GetUnit() == eCSSUnit_Array &&
-                     actual.GetArrayValue()->Count() == 2 &&
-                     actual.GetArrayValue()->Item(0).GetUnit() ==
-                       eCSSUnit_Integer &&
-                     actual.GetArrayValue()->Item(1).GetUnit() ==
-                       eCSSUnit_Integer,
-                     "bad actual value");
-        NS_ASSERTION(required.GetUnit() == eCSSUnit_Array &&
-                     required.GetArrayValue()->Count() == 2 &&
-                     required.GetArrayValue()->Item(0).GetUnit() ==
-                       eCSSUnit_Integer &&
-                     required.GetArrayValue()->Item(1).GetUnit() ==
-                       eCSSUnit_Integer,
-                     "bad required value");
-        // Convert to int64_t so we can multiply without worry.  Note
+        NS_ASSERTION(IsRatioValue(actual), "bad actual value");
+        NS_ASSERTION(IsRatioValue(required), "bad required value");
+        // Convert to double so we can multiply without worry.  Note
         // that while the spec requires that both halves of |required|
         // be positive, the numerator or denominator of |actual| might
         // be zero (e.g., when testing 'aspect-ratio' on a 0-width or
         // 0-height iframe).
-        int64_t actualNum = actual.GetArrayValue()->Item(0).GetIntValue(),
-                actualDen = actual.GetArrayValue()->Item(1).GetIntValue(),
-                requiredNum = required.GetArrayValue()->Item(0).GetIntValue(),
-                requiredDen = required.GetArrayValue()->Item(1).GetIntValue();
-        cmp = DoCompare(actualNum * requiredDen, requiredNum * actualDen);
+        cmp = DoCompare(RatioComponentValue(actual, 0) *
+                        RatioComponentValue(required, 1),
+                        RatioComponentValue(required, 0) *
+                        RatioComponentValue(actual, 1));
       }
       break;
     case nsMediaFeature::eResolution:
@@ -606,6 +688,104 @@ nsDocumentRuleResultCacheKey::SizeOfExcludingThis(MallocSizeOf aMallocSizeOf) co
 }
 
 void
+AppendMediaExpressionToString(nsAString& aString,
+                              const nsMediaExpression& aExpression)
+{
+  const nsMediaFeature* feature = aExpression.mFeature;
+  if (feature->mReqFlags & nsMediaFeature::eHasWebkitPrefix) {
+    aString.AppendLiteral("-webkit-");
+  }
+  if (aExpression.mRange == nsMediaExpression::eMin) {
+    aString.AppendLiteral("min-");
+  } else if (aExpression.mRange == nsMediaExpression::eMax) {
+    aString.AppendLiteral("max-");
+  }
+
+  aString.Append(nsDependentAtomString(*feature->mName));
+
+  if (aExpression.mValue.GetUnit() != eCSSUnit_Null) {
+    if (aExpression.mRange == nsMediaExpression::eMinExclusive) {
+      aString.AppendLiteral(" > ");
+    } else if (aExpression.mRange == nsMediaExpression::eMaxExclusive) {
+      aString.AppendLiteral(" < ");
+    } else {
+      aString.AppendLiteral(": ");
+    }
+    switch (feature->mValueType) {
+      case nsMediaFeature::eLength:
+        NS_ASSERTION(aExpression.mValue.IsLengthUnit() ||
+                     aExpression.mValue.IsCalcUnit(), "bad unit");
+        // Use 'width' as a property that takes length values
+        // written in the normal way.
+        aExpression.mValue.AppendToString(eCSSProperty_width, aString,
+                                          nsCSSValue::eNormalized);
+        break;
+      case nsMediaFeature::eInteger:
+      case nsMediaFeature::eBoolInteger:
+        NS_ASSERTION(aExpression.mValue.GetUnit() == eCSSUnit_Integer,
+                     "bad unit");
+        // Use 'z-index' as a property that takes integer values
+        // written without anything extra.
+        aExpression.mValue.AppendToString(eCSSProperty_z_index, aString,
+                                          nsCSSValue::eNormalized);
+        break;
+      case nsMediaFeature::eFloat:
+        {
+          NS_ASSERTION(aExpression.mValue.GetUnit() == eCSSUnit_Number,
+                       "bad unit");
+          // Use 'line-height' as a property that takes float values
+          // written in the normal way.
+          aExpression.mValue.AppendToString(eCSSProperty_line_height, aString,
+                                            nsCSSValue::eNormalized);
+        }
+        break;
+      case nsMediaFeature::eIntRatio:
+      case nsMediaFeature::eFloatRatio:
+        {
+          NS_ASSERTION(IsRatioValue(aExpression.mValue), "bad unit");
+          nsCSSValue::Array* array = aExpression.mValue.GetArrayValue();
+          NS_ASSERTION(array->Count() == 2, "unexpected length");
+          array->Item(0).AppendToString(eCSSProperty_z_index, aString,
+                                        nsCSSValue::eNormalized);
+          if (RatioComponentValue(aExpression.mValue, 1) != 1.0) {
+            aString.Append('/');
+            array->Item(1).AppendToString(eCSSProperty_z_index, aString,
+                                          nsCSSValue::eNormalized);
+          }
+        }
+        break;
+      case nsMediaFeature::eResolution:
+        {
+          aString.AppendFloat(aExpression.mValue.GetFloatValue());
+          if (aExpression.mValue.GetUnit() == eCSSUnit_Inch) {
+            aString.AppendLiteral("dpi");
+          } else if (aExpression.mValue.GetUnit() == eCSSUnit_Pixel) {
+            aString.AppendLiteral("dppx");
+          } else {
+            NS_ASSERTION(aExpression.mValue.GetUnit() == eCSSUnit_Centimeter,
+                         "bad unit");
+            aString.AppendLiteral("dpcm");
+          }
+        }
+        break;
+      case nsMediaFeature::eEnumerated:
+        NS_ASSERTION(aExpression.mValue.GetUnit() == eCSSUnit_Enumerated,
+                     "bad unit");
+        AppendASCIItoUTF16(
+            nsCSSProps::ValueToKeyword(aExpression.mValue.GetIntValue(),
+                                       feature->mData.mKeywordTable),
+            aString);
+        break;
+      case nsMediaFeature::eIdent:
+        NS_ASSERTION(aExpression.mValue.GetUnit() == eCSSUnit_Ident,
+                     "bad unit");
+        aString.Append(aExpression.mValue.GetStringBufferValue());
+        break;
+    }
+  }
+}
+
+void
 nsMediaQuery::AppendToString(nsAString& aString) const
 {
   if (mHadUnknownExpression) {
@@ -630,102 +810,7 @@ nsMediaQuery::AppendToString(nsAString& aString) const
       aString.AppendLiteral(" and ");
     aString.Append('(');
 
-    const nsMediaExpression &expr = mExpressions[i];
-    const nsMediaFeature *feature = expr.mFeature;
-    if (feature->mReqFlags & nsMediaFeature::eHasWebkitPrefix) {
-      aString.AppendLiteral("-webkit-");
-    }
-    if (expr.mRange == nsMediaExpression::eMin) {
-      aString.AppendLiteral("min-");
-    } else if (expr.mRange == nsMediaExpression::eMax) {
-      aString.AppendLiteral("max-");
-    }
-
-    aString.Append(nsDependentAtomString(*feature->mName));
-
-    if (expr.mValue.GetUnit() != eCSSUnit_Null) {
-      if (expr.mRange == nsMediaExpression::eMinExclusive) {
-        aString.AppendLiteral(" > ");
-      } else if (expr.mRange == nsMediaExpression::eMaxExclusive) {
-        aString.AppendLiteral(" < ");
-      } else {
-        aString.AppendLiteral(": ");
-      }
-      switch (feature->mValueType) {
-        case nsMediaFeature::eLength:
-          NS_ASSERTION(expr.mValue.IsLengthUnit() || expr.mValue.IsCalcUnit(),
-                       "bad unit");
-          // Use 'width' as a property that takes length values
-          // written in the normal way.
-          expr.mValue.AppendToString(eCSSProperty_width, aString,
-                                     nsCSSValue::eNormalized);
-          break;
-        case nsMediaFeature::eInteger:
-        case nsMediaFeature::eBoolInteger:
-          NS_ASSERTION(expr.mValue.GetUnit() == eCSSUnit_Integer,
-                       "bad unit");
-          // Use 'z-index' as a property that takes integer values
-          // written without anything extra.
-          expr.mValue.AppendToString(eCSSProperty_z_index, aString,
-                                     nsCSSValue::eNormalized);
-          break;
-        case nsMediaFeature::eFloat:
-          {
-            NS_ASSERTION(expr.mValue.GetUnit() == eCSSUnit_Number,
-                         "bad unit");
-            // Use 'line-height' as a property that takes float values
-            // written in the normal way.
-            expr.mValue.AppendToString(eCSSProperty_line_height, aString,
-                                       nsCSSValue::eNormalized);
-          }
-          break;
-        case nsMediaFeature::eIntRatio:
-          {
-            NS_ASSERTION(expr.mValue.GetUnit() == eCSSUnit_Array,
-                         "bad unit");
-            nsCSSValue::Array *array = expr.mValue.GetArrayValue();
-            NS_ASSERTION(array->Count() == 2, "unexpected length");
-            NS_ASSERTION(array->Item(0).GetUnit() == eCSSUnit_Integer,
-                         "bad unit");
-            NS_ASSERTION(array->Item(1).GetUnit() == eCSSUnit_Integer,
-                         "bad unit");
-            array->Item(0).AppendToString(eCSSProperty_z_index, aString,
-                                          nsCSSValue::eNormalized);
-            aString.Append('/');
-            array->Item(1).AppendToString(eCSSProperty_z_index, aString,
-                                          nsCSSValue::eNormalized);
-          }
-          break;
-        case nsMediaFeature::eResolution:
-          {
-            aString.AppendFloat(expr.mValue.GetFloatValue());
-            if (expr.mValue.GetUnit() == eCSSUnit_Inch) {
-              aString.AppendLiteral("dpi");
-            } else if (expr.mValue.GetUnit() == eCSSUnit_Pixel) {
-              aString.AppendLiteral("dppx");
-            } else {
-              NS_ASSERTION(expr.mValue.GetUnit() == eCSSUnit_Centimeter,
-                           "bad unit");
-              aString.AppendLiteral("dpcm");
-            }
-          }
-          break;
-        case nsMediaFeature::eEnumerated:
-          NS_ASSERTION(expr.mValue.GetUnit() == eCSSUnit_Enumerated,
-                       "bad unit");
-          AppendASCIItoUTF16(
-              nsCSSProps::ValueToKeyword(expr.mValue.GetIntValue(),
-                                         feature->mData.mKeywordTable),
-              aString);
-          break;
-        case nsMediaFeature::eIdent:
-          NS_ASSERTION(expr.mValue.GetUnit() == eCSSUnit_Ident,
-                       "bad unit");
-          aString.Append(expr.mValue.GetStringBufferValue());
-          break;
-      }
-    }
-
+    AppendMediaExpressionToString(aString, mExpressions[i]);
     aString.Append(')');
   }
 }
@@ -1782,6 +1867,12 @@ CSSStyleSheet::DidDirty()
              "caller must have called WillDirty()");
   ClearRuleCascades();
   NotifyAdopterRuleChanged();
+  if (mOwningNode && mOwningNode->IsContent()) {
+    if (dom::ShadowRoot* shadowRoot =
+          mOwningNode->AsContent()->GetContainingShadow()) {
+      shadowRoot->StyleSheetChanged();
+    }
+  }
 }
 
 void
@@ -1839,6 +1930,121 @@ RuleHasPendingChildSheet(css::Rule *cssRule)
   return cssSheet != nullptr && !cssSheet->IsComplete();
 }
 
+static MOZ_ALWAYS_INLINE uint32_t
+ThrowDOMHierarchyRequestError(ErrorResult& aRv)
+{
+  aRv.Throw(NS_ERROR_DOM_HIERARCHY_REQUEST_ERR);
+  return 0;
+}
+
+// Check whether inserting a rule of type |aNewType| at |aIndex| preserves
+// the required stylesheet section ordering (CSS Cascade 5 §2 & §6.4.4.2):
+//   [@charset]? [@layer stmt]* [@import]* [@namespace]* [general]*
+// where [general] includes style rules, @layer blocks, @media, etc., as well
+// as any @layer statement rules that appear after @import or @namespace.
+static MOZ_ALWAYS_INLINE bool
+CanInsertRuleAt(CSSStyleSheetInner* aInner, int32_t aNewType, uint32_t aIndex)
+{
+  int32_t count = aInner->mOrderedRules.Count();
+  int32_t charsetEnd = 0;
+  if (count > 0 &&
+      aInner->mOrderedRules.SafeObjectAt(0)->GetType() == css::Rule::CHARSET_RULE) {
+    charsetEnd = 1;
+  }
+
+  // @charset is only allowed at index 0, and at most once.
+  if (aNewType == css::Rule::CHARSET_RULE) {
+    return aIndex == 0 && charsetEnd == 0;
+  }
+
+  // Nothing may be inserted before an existing @charset rule.
+  if (int32_t(aIndex) < charsetEnd) {
+    return false;
+  }
+
+  // Locate the contiguous @import and @namespace ranges, and the start of the
+  // general section (the first non-early rule).
+  int32_t firstImport = -1;
+  int32_t lastImport = -1;
+  int32_t firstNamespace = -1;
+  int32_t lastNamespace = -1;
+  int32_t firstGeneral = count;
+  bool seenImportOrNamespace = false;
+
+  for (int32_t i = charsetEnd; i < count; ++i) {
+    int32_t type = aInner->mOrderedRules.SafeObjectAt(i)->GetType();
+    if (type == css::Rule::IMPORT_RULE) {
+      if (firstImport == -1) {
+        firstImport = i;
+      }
+      lastImport = i;
+      seenImportOrNamespace = true;
+    } else if (type == css::Rule::NAMESPACE_RULE) {
+      if (firstNamespace == -1) {
+        firstNamespace = i;
+      }
+      lastNamespace = i;
+      seenImportOrNamespace = true;
+    } else if (type != css::Rule::LAYER_STATEMENT_RULE ||
+               seenImportOrNamespace) {
+      // Any non-layer-statement rule, or a @layer statement appearing after
+      // @import/@namespace, starts the general section.
+      if (firstGeneral == count) {
+        firstGeneral = i;
+      }
+    }
+  }
+
+  int32_t idx = int32_t(aIndex);
+  // Combined span [importNsStart .. importNsEnd] of all @import/@namespace rules.
+  int32_t importNsStart = (firstImport != -1) ? firstImport : firstNamespace;
+  int32_t importNsEnd = (lastNamespace != -1) ? lastNamespace : lastImport;
+
+  if (aNewType == css::Rule::IMPORT_RULE) {
+    // @import rules must stay contiguous and precede @namespace and general rules.
+    if (firstImport != -1) {
+      return idx >= firstImport && idx <= lastImport + 1;
+    }
+    if (firstNamespace != -1) {
+      // Must be immediately before @namespace so no @layer stmt sits between them.
+      return idx == firstNamespace;
+    }
+    // No @import or @namespace yet: allowed anywhere before the general section
+    // (any @layer statements after |idx| become part of the general section).
+    return idx <= firstGeneral;
+  }
+
+  if (aNewType == css::Rule::NAMESPACE_RULE) {
+    // @namespace rules must stay contiguous, follow @import, and precede general rules.
+    if (firstNamespace != -1) {
+      return idx >= firstNamespace && idx <= lastNamespace + 1;
+    }
+    if (lastImport != -1) {
+      // Must be immediately after @import so no @layer stmt sits between them.
+      return idx == lastImport + 1;
+    }
+    // No @import or @namespace yet: allowed anywhere before the general section.
+    return idx <= firstGeneral;
+  }
+
+  if (aNewType == css::Rule::LAYER_STATEMENT_RULE) {
+    // @layer statement rules are allowed before all @import/@namespace rules
+    // (early section) or after all of them (general section), but never
+    // interleaved between @import and/or @namespace rules.
+    if (importNsStart != -1 && idx > importNsStart && idx <= importNsEnd) {
+      return false;
+    }
+    return true;
+  }
+
+  // General rule (style rule, @layer block, @media, etc.): must come after
+  // all @import and @namespace rules.
+  if (importNsEnd != -1 && idx <= importNsEnd) {
+    return false;
+  }
+  return true;
+}
+
 uint32_t
 CSSStyleSheet::InsertRuleInternal(const nsAString& aRule,
                                   uint32_t aIndex,
@@ -1885,55 +2091,8 @@ CSSStyleSheet::InsertRuleInternal(const nsAString& aRule,
     return 0;
   }
 
-  // check that we're not inserting before a charset rule
-  css::Rule* nextRule = mInner->mOrderedRules.SafeObjectAt(aIndex);
-  if (nextRule) {
-    int32_t nextType = nextRule->GetType();
-    if (nextType == css::Rule::CHARSET_RULE) {
-      aRv.Throw(NS_ERROR_DOM_HIERARCHY_REQUEST_ERR);
-      return 0;
-    }
-
-    if (nextType == css::Rule::IMPORT_RULE &&
-        newType != css::Rule::CHARSET_RULE &&
-        newType != css::Rule::IMPORT_RULE) {
-      aRv.Throw(NS_ERROR_DOM_HIERARCHY_REQUEST_ERR);
-      return 0;
-    }
-
-    if (nextType == css::Rule::NAMESPACE_RULE &&
-        newType != css::Rule::CHARSET_RULE &&
-        newType != css::Rule::IMPORT_RULE &&
-        newType != css::Rule::NAMESPACE_RULE) {
-      aRv.Throw(NS_ERROR_DOM_HIERARCHY_REQUEST_ERR);
-      return 0;
-    }
-  }
-
-  if (aIndex != 0) {
-    // no inserting charset at nonzero position
-    if (newType == css::Rule::CHARSET_RULE) {
-      aRv.Throw(NS_ERROR_DOM_HIERARCHY_REQUEST_ERR);
-      return 0;
-    }
-
-    css::Rule* prevRule = mInner->mOrderedRules.SafeObjectAt(aIndex - 1);
-    int32_t prevType = prevRule->GetType();
-
-    if (newType == css::Rule::IMPORT_RULE &&
-        prevType != css::Rule::CHARSET_RULE &&
-        prevType != css::Rule::IMPORT_RULE) {
-      aRv.Throw(NS_ERROR_DOM_HIERARCHY_REQUEST_ERR);
-      return 0;
-    }
-
-    if (newType == css::Rule::NAMESPACE_RULE &&
-        prevType != css::Rule::CHARSET_RULE &&
-        prevType != css::Rule::IMPORT_RULE &&
-        prevType != css::Rule::NAMESPACE_RULE) {
-      aRv.Throw(NS_ERROR_DOM_HIERARCHY_REQUEST_ERR);
-      return 0;
-    }
+  if (!CanInsertRuleAt(mInner, newType, aIndex)) {
+    return ThrowDOMHierarchyRequestError(aRv);
   }
 
   if (!mInner->mOrderedRules.InsertObjectAt(rule, aIndex)) {
@@ -2142,6 +2301,7 @@ CSSStyleSheet::InsertRuleIntoGroup(const nsAString & aRule,
   switch (rule->GetType()) {
     case css::Rule::STYLE_RULE:
     case css::Rule::MEDIA_RULE:
+    case css::Rule::CONTAINER_RULE:
     case css::Rule::FONT_FACE_RULE:
     case css::Rule::PAGE_RULE:
     case css::Rule::KEYFRAMES_RULE:

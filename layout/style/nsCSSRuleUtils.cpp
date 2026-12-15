@@ -1764,6 +1764,15 @@ nsCSSHasSelectorData::Branch::AddSelector(nsCSSSelector* aSelector)
         }
         continue;
       }
+      // State-only pseudo-classes are invalidated by ContentStateChanged,
+      // including when an attribute changes a form control's state. They do
+      // not depend on arbitrary attributes. In particular, treating
+      // html:has(:fullscreen) as an all-attribute dependency restyles the
+      // entire document for unrelated changes such as tooltip positioning.
+      if (!nsCSSPseudoClasses::sPseudoClassStates[
+            static_cast<CSSPseudoClassTypeBase>(pseudo->mType)].IsEmpty()) {
+        continue;
+      }
       switch (pseudo->mType) {
         case CSSPseudoClassType::mozHasRelativeAnchor:
         case CSSPseudoClassType::empty:
@@ -1786,7 +1795,7 @@ nsCSSHasSelectorData::Branch::AddSelector(nsCSSSelector* aSelector)
           break;
         default:
           // Pseudo-classes can depend on attributes implicitly (:lang(),
-          // :dir(), form states, etc.). Keep those cases conservative.
+          // :dir(), etc.). Keep those cases conservative.
           mAllAttributes = true;
           break;
       }
@@ -1803,6 +1812,7 @@ nsCSSHasSelectorData::Branch::Merge(const Branch& aOther)
   MOZ_ASSERT(mCombinator == aOther.mCombinator && mIsLocal == aOther.mIsLocal);
   mStates |= aOther.mStates;
   mAllAttributes |= aOther.mAllAttributes;
+  mCanFilterContent &= aOther.mCanFilterContent;
   for (nsIAtom* attr : aOther.mAttributes) {
     AddHasDependencyAtom(mAttributes, attr);
   }
@@ -1888,6 +1898,11 @@ nsCSSHasSelectorData::nsCSSHasSelectorData(nsCSSSelectorList* aList)
     branch->mCombinator = anchor->mOperator;
     branch->mIsLocal = list->mSelectors->mNext == anchor &&
                        IsLocalHasCompound(list->mSelectors);
+    // A local descendant/child compound with a required class cannot change
+    // its match when a subtree containing none of its classes is inserted or
+    // removed. Sibling and structural selectors must remain conservative.
+    branch->mCanFilterContent = branch->mIsLocal && !branch->IsSibling() &&
+                                list->mSelectors->mClassList;
     mHasSibling |= branch->IsSibling();
   }
 }
@@ -1922,16 +1937,50 @@ nsCSSHasSelectorData::Branch::MightDependOnAttribute(
 }
 
 bool
+nsCSSHasSelectorData::Branch::MightDependOnContent(
+  nsIContent* aChangedContent, bool aFollowingSiblings) const
+{
+  if (!mCanFilterContent || !aChangedContent) {
+    return true;
+  }
+  nsCaseTreatment caseTreatment =
+    aChangedContent->OwnerDoc()->GetCompatibilityMode() == eCompatibility_NavQuirks
+      ? eIgnoreCase : eCaseMatters;
+  for (nsIContent* root = aChangedContent; root;
+       root = aFollowingSiblings ? root->GetNextSibling() : nullptr) {
+    for (nsIContent* node = root; node; node = node->GetNextNode(root)) {
+      if (!node->IsElement()) {
+        continue;
+      }
+      const nsAttrValue* classes = node->AsElement()->GetClasses();
+      if (classes) {
+        for (nsIAtom* cls : mClasses) {
+          if (classes->Contains(cls, caseTreatment)) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
+bool
 HasSelectorDependency::MightDependOnChange(
   Element* aAnchor, nsINode* aNode, EventStates aStateMask,
   nsIAtom* aAttribute, const nsAttrValue* aNewClasses,
   bool aCompareClasses, bool aSibling, bool aNodeIsFollowingSibling,
-  bool aIsTextChange) const
+  bool aIsTextChange, nsIContent* aChangedContent,
+  bool aFollowingSiblings) const
 {
   bool contentChange = !aAttribute && aStateMask.IsEmpty();
   for (const auto& branch : mBranches) {
     if ((aIsTextChange && branch.mIsLocal) ||
         branch.IsSibling() != aSibling ||
+        // A sibling-relative selector can only observe siblings before the
+        // changed subtree. This also applies when the selector continues
+        // into that sibling's descendants, not just to a local compound.
+        (aSibling && branch.IsSibling() && !aNodeIsFollowingSibling) ||
         (!aStateMask.IsEmpty() &&
          !branch.mStates.HasAtLeastOneOfStates(aStateMask)) ||
         (aAttribute && !branch.MightDependOnAttribute(
@@ -1964,6 +2013,10 @@ HasSelectorDependency::MightDependOnChange(
           continue;
         }
       }
+    }
+    if (contentChange && !branch.MightDependOnContent(
+          aChangedContent, aFollowingSiblings)) {
+      continue;
     }
     return true;
   }

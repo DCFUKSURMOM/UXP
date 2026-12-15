@@ -3033,6 +3033,8 @@ nsStyleDisplay::nsStyleDisplay(nsPresContext* aContext)
   : mDisplay(StyleDisplay::Inline)
   , mOriginalDisplay(StyleDisplay::Inline)
   , mContain(NS_STYLE_CONTAIN_NONE)
+  , mContainerType(NS_STYLE_CONTAINER_TYPE_NORMAL)
+  , mLineClamp(0)
   , mAppearance(NS_THEME_NONE)
   , mPosition(NS_STYLE_POSITION_STATIC)
   , mFloat(StyleFloat::None)
@@ -3095,6 +3097,8 @@ nsStyleDisplay::nsStyleDisplay(const nsStyleDisplay& aSource)
   , mDisplay(aSource.mDisplay)
   , mOriginalDisplay(aSource.mOriginalDisplay)
   , mContain(aSource.mContain)
+  , mContainerType(aSource.mContainerType)
+  , mContainerNames(aSource.mContainerNames)
   , mAppearance(aSource.mAppearance)
   , mPosition(aSource.mPosition)
   , mFloat(aSource.mFloat)
@@ -3159,6 +3163,9 @@ nsStyleDisplay::CalcDifference(const nsStyleDisplay& aNewData) const
       || mPosition != aNewData.mPosition
       || mDisplay != aNewData.mDisplay
       || mContain != aNewData.mContain
+      || mContainerType != aNewData.mContainerType
+      || mLineClamp != aNewData.mLineClamp
+      || mContainerNames != aNewData.mContainerNames
       || (mFloat == StyleFloat::None) != (aNewData.mFloat == StyleFloat::None)
       || mScrollBehavior != aNewData.mScrollBehavior
       || mScrollSnapTypeX != aNewData.mScrollSnapTypeX
@@ -3375,6 +3382,17 @@ nsStyleDisplay::CalcDifference(const nsStyleDisplay& aNewData) const
   return hint;
 }
 
+bool
+nsStyleDisplay::HasContainerName(const nsAString& aName) const
+{
+  for (const nsString& name : mContainerNames) {
+    if (name.Equals(aName)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // --------------------
 // nsStyleVisibility
 //
@@ -3388,6 +3406,7 @@ nsStyleVisibility::nsStyleVisibility(nsPresContext* aContext)
   , mWritingMode(NS_STYLE_WRITING_MODE_HORIZONTAL_TB)
   , mTextOrientation(NS_STYLE_TEXT_ORIENTATION_MIXED)
   , mColorAdjust(NS_STYLE_COLOR_ADJUST_ECONOMY)
+  , mColorScheme(NS_STYLE_COLOR_SCHEME_NORMAL)
 {
   MOZ_COUNT_CTOR(nsStyleVisibility);
 }
@@ -3400,6 +3419,7 @@ nsStyleVisibility::nsStyleVisibility(const nsStyleVisibility& aSource)
   , mWritingMode(aSource.mWritingMode)
   , mTextOrientation(aSource.mTextOrientation)
   , mColorAdjust(aSource.mColorAdjust)
+  , mColorScheme(aSource.mColorScheme)
 {
   MOZ_COUNT_CTOR(nsStyleVisibility);
 }
@@ -3436,6 +3456,9 @@ nsStyleVisibility::CalcDifference(const nsStyleVisibility& aNewData) const
     if (mColorAdjust != aNewData.mColorAdjust) {
       // color-adjust only affects media where dynamic changes can't happen.
       hint |= nsChangeHint_NeutralChange;
+    }
+    if (mColorScheme != aNewData.mColorScheme) {
+      hint |= nsChangeHint_RepaintFrame;
     }
   }
   return hint;

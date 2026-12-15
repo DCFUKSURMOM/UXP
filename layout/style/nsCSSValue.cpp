@@ -1079,8 +1079,29 @@ struct CSSValueSerializeCalcOps {
   {
     MOZ_ASSERT(aValue.GetUnit() == eCSSUnit_Percent ||
                aValue.IsLengthUnit() ||
+               aValue.IsAngularUnit() ||
+               aValue.IsTimeUnit() ||
+               aValue.IsFrequencyUnit() ||
                aValue.GetUnit() == eCSSUnit_Number,
                "unexpected unit");
+    if (nsCSSValue::IsFloatUnit(aValue.GetUnit())) {
+      float val = aValue.GetFloatValue();
+      if (!std::isfinite(val)) {
+        if (std::isnan(val)) {
+          mResult.AppendLiteral("NaN");
+        } else if (val < 0.0f) {
+          mResult.AppendLiteral("-infinity");
+        } else {
+          mResult.AppendLiteral("infinity");
+        }
+        if (aValue.GetUnit() != eCSSUnit_Number) {
+          mResult.AppendLiteral(" * ");
+          nsCSSValue unitOne(1.0f, aValue.GetUnit());
+          unitOne.AppendToString(mProperty, mResult, mValueSerialization);
+        }
+        return;
+      }
+    }
     aValue.AppendToString(mProperty, mResult, mValueSerialization);
   }
 
@@ -1664,6 +1685,17 @@ nsCSSValue::AppendToString(nsCSSPropertyID aProperty, nsAString& aResult,
   /* Although Function is backed by an Array, we'll handle it separately
    * because it's a bit quirky.
    */
+  else if (eCSSUnit_LightDark == unit) {
+    const nsCSSValue::Array* array = GetArrayValue();
+    MOZ_ASSERT(array->Count() == 2,
+               "light-dark() must have exactly 2 arguments.");
+    aResult.AppendLiteral("light-dark(");
+    array->Item(0).AppendToString(aProperty, aResult, aSerialization);
+    aResult.AppendLiteral(", ");
+    array->Item(1).AppendToString(aProperty, aResult, aSerialization);
+    aResult.Append(char16_t(')'));
+    return;
+  }
   else if (eCSSUnit_Function == unit) {
     const nsCSSValue::Array* array = GetArrayValue();
     MOZ_ASSERT(array->Count() >= 1,
@@ -1870,15 +1902,22 @@ nsCSSValue::AppendToString(nsCSSPropertyID aProperty, nsAString& aResult,
     case eCSSProperty_contain:
       if (intValue & NS_STYLE_CONTAIN_STRICT) {
         NS_ASSERTION(intValue == (NS_STYLE_CONTAIN_STRICT | NS_STYLE_CONTAIN_ALL_BITS),
-                     "contain: strict should imply contain: layout style paint");
+                     "contain: strict should imply all containment bits");
         // Only output strict.
         intValue = NS_STYLE_CONTAIN_STRICT;
+        nsStyleUtil::AppendBitmaskCSSValue(aProperty, intValue,
+                                           NS_STYLE_CONTAIN_STRICT,
+                                           NS_STYLE_CONTAIN_INLINE_SIZE,
+                                           aResult);
+      } else if (intValue == NS_STYLE_CONTAIN_CONTENT) {
+        // Keep the keyword instead of spelling out layout style paint.
+        aResult.AppendLiteral("content");
+      } else {
+        nsStyleUtil::AppendBitmaskCSSValue(aProperty, intValue,
+                                           NS_STYLE_CONTAIN_STRICT,
+                                           NS_STYLE_CONTAIN_INLINE_SIZE,
+                                           aResult);
       }
-      nsStyleUtil::AppendBitmaskCSSValue(aProperty,
-                                         intValue,
-                                         NS_STYLE_CONTAIN_STRICT,
-                                         NS_STYLE_CONTAIN_PAINT,
-                                         aResult);
       break;
 
     case eCSSProperty_align_content:
@@ -2321,6 +2360,7 @@ nsCSSValue::AppendToString(nsCSSPropertyID aProperty, nsAString& aResult,
     case eCSSUnit_Local_Font:   break;
     case eCSSUnit_Font_Format:  break;
     case eCSSUnit_Function:     break;
+    case eCSSUnit_LightDark:    break;
     case eCSSUnit_Calc:         break;
     case eCSSUnit_Calc_Plus:    break;
     case eCSSUnit_Calc_Minus:   break;
@@ -2330,6 +2370,16 @@ nsCSSValue::AppendToString(nsCSSPropertyID aProperty, nsAString& aResult,
     case eCSSUnit_Calc_Min:     break;
     case eCSSUnit_Calc_Max:     break;
     case eCSSUnit_Calc_Clamp:   break;
+    case eCSSUnit_Calc_Abs:     break;
+    case eCSSUnit_Calc_Sign:    break;
+    case eCSSUnit_Calc_Round_Nearest: break;
+    case eCSSUnit_Calc_Round_Up:      break;
+    case eCSSUnit_Calc_Round_Down:    break;
+    case eCSSUnit_Calc_Round_ToZero:  break;
+    case eCSSUnit_Calc_Mod:     break;
+    case eCSSUnit_Calc_Rem:     break;
+    case eCSSUnit_Calc_Hypot:   break;
+    case eCSSUnit_Calc_Atan2:   break;
     case eCSSUnit_Integer:      break;
     case eCSSUnit_Enumerated:   break;
     case eCSSUnit_EnumColor:             break;
@@ -2373,6 +2423,13 @@ nsCSSValue::AppendToString(nsCSSPropertyID aProperty, nsAString& aResult,
     case eCSSUnit_ViewportHeight: aResult.AppendLiteral("vh");   break;
     case eCSSUnit_ViewportMin:    aResult.AppendLiteral("vmin"); break;
     case eCSSUnit_ViewportMax:    aResult.AppendLiteral("vmax"); break;
+
+    case eCSSUnit_CQW:    aResult.AppendLiteral("cqw");   break;
+    case eCSSUnit_CQH:    aResult.AppendLiteral("cqh");   break;
+    case eCSSUnit_CQI:    aResult.AppendLiteral("cqi");   break;
+    case eCSSUnit_CQB:    aResult.AppendLiteral("cqb");   break;
+    case eCSSUnit_CQMin:  aResult.AppendLiteral("cqmin"); break;
+    case eCSSUnit_CQMax:  aResult.AppendLiteral("cqmax"); break;
 
     case eCSSUnit_SmallViewportWidth:    aResult.AppendLiteral("svw");   break;
     case eCSSUnit_SmallViewportHeight:   aResult.AppendLiteral("svh");   break;
@@ -2456,6 +2513,7 @@ nsCSSValue::SizeOfExcludingThis(mozilla::MallocSizeOf aMallocSizeOf) const
     case eCSSUnit_Steps:
     case eCSSUnit_Symbols:
     case eCSSUnit_Function:
+    case eCSSUnit_LightDark:
     case eCSSUnit_Calc:
     case eCSSUnit_Calc_Plus:
     case eCSSUnit_Calc_Minus:
@@ -2465,6 +2523,16 @@ nsCSSValue::SizeOfExcludingThis(mozilla::MallocSizeOf aMallocSizeOf) const
     case eCSSUnit_Calc_Min:
     case eCSSUnit_Calc_Max:
     case eCSSUnit_Calc_Clamp:
+    case eCSSUnit_Calc_Abs:
+    case eCSSUnit_Calc_Sign:
+    case eCSSUnit_Calc_Round_Nearest:
+    case eCSSUnit_Calc_Round_Up:
+    case eCSSUnit_Calc_Round_Down:
+    case eCSSUnit_Calc_Round_ToZero:
+    case eCSSUnit_Calc_Mod:
+    case eCSSUnit_Calc_Rem:
+    case eCSSUnit_Calc_Hypot:
+    case eCSSUnit_Calc_Atan2:
       break;
 
     // URL

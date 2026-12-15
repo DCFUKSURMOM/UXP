@@ -46,6 +46,7 @@
 #include "nsXMLNameSpaceMap.h"
 #include "nsError.h"
 #include "nsIMediaList.h"
+#include "nsContainerCondition.h"
 #include "nsStyleUtil.h"
 #include "nsIPrincipal.h"
 #include "mozilla/Sprintf.h"
@@ -74,6 +75,7 @@ static bool sMozGradientsEnabled;
 static bool sControlCharVisibility;
 static bool sLegacyNegationPseudoClassEnabled;
 static bool sCascadeLayersEnabled;
+static bool sContainerQueriesEnabled;
 static bool sNestingEnabled;
 
 const uint32_t
@@ -173,8 +175,7 @@ struct ReducePercentageCalcOps : ReduceNumberCalcOps
 };
 
 struct ReduceDimensionCalcOps : public mozilla::css::BasicFloatCalcOps,
-                                public mozilla::css::CSSValueInputCalcOps,
-                                public mozilla::css::NumbersAlreadyNormalizedOps
+                                public mozilla::css::CSSValueInputCalcOps
 {
   enum class DimensionType {
     Angle,
@@ -185,6 +186,12 @@ struct ReduceDimensionCalcOps : public mozilla::css::BasicFloatCalcOps,
   explicit ReduceDimensionCalcOps(DimensionType aDimensionType)
     : mDimensionType(aDimensionType)
   {
+  }
+
+  float ComputeNumber(const nsCSSValue& aValue)
+  {
+    ReduceNumberCalcOps ops;
+    return mozilla::css::ComputeCalc(aValue, ops);
   }
 
   result_type ComputeLeafValue(const nsCSSValue& aValue)
@@ -267,6 +274,16 @@ RoundFloatToCSSInteger(float aValue)
 static bool
 IsCalcSpecialNumberIdent(const nsAString& aIdent, float& aValue)
 {
+  if (aIdent.LowerCaseEqualsLiteral("e")) {
+    aValue = float(M_E);
+    return true;
+  }
+
+  if (aIdent.LowerCaseEqualsLiteral("pi")) {
+    aValue = float(M_PI);
+    return true;
+  }
+
   if (aIdent.LowerCaseEqualsLiteral("nan")) {
     aValue = std::numeric_limits<float>::quiet_NaN();
     return true;
@@ -286,11 +303,28 @@ IsCalcSpecialNumberIdent(const nsAString& aIdent, float& aValue)
 }
 
 static bool
-IsCalcNumberFunctionName(const nsAString& aIdent)
+IsCalcMathFunctionName(const nsAString& aIdent)
 {
   return aIdent.LowerCaseEqualsLiteral("min") ||
          aIdent.LowerCaseEqualsLiteral("max") ||
-         aIdent.LowerCaseEqualsLiteral("clamp");
+         aIdent.LowerCaseEqualsLiteral("clamp") ||
+         aIdent.LowerCaseEqualsLiteral("round") ||
+         aIdent.LowerCaseEqualsLiteral("mod") ||
+         aIdent.LowerCaseEqualsLiteral("rem") ||
+         aIdent.LowerCaseEqualsLiteral("sin") ||
+         aIdent.LowerCaseEqualsLiteral("cos") ||
+         aIdent.LowerCaseEqualsLiteral("tan") ||
+         aIdent.LowerCaseEqualsLiteral("asin") ||
+         aIdent.LowerCaseEqualsLiteral("acos") ||
+         aIdent.LowerCaseEqualsLiteral("atan") ||
+         aIdent.LowerCaseEqualsLiteral("atan2") ||
+         aIdent.LowerCaseEqualsLiteral("pow") ||
+         aIdent.LowerCaseEqualsLiteral("sqrt") ||
+         aIdent.LowerCaseEqualsLiteral("hypot") ||
+         aIdent.LowerCaseEqualsLiteral("log") ||
+         aIdent.LowerCaseEqualsLiteral("exp") ||
+         aIdent.LowerCaseEqualsLiteral("abs") ||
+         aIdent.LowerCaseEqualsLiteral("sign");
 }
 
 static void
@@ -299,12 +333,6 @@ WrapCalcNumberValue(nsCSSValue& aValue, float aNumber)
   RefPtr<nsCSSValue::Array> arr = nsCSSValue::Array::Create(1);
   arr->Item(0).SetFloatValue(aNumber, eCSSUnit_Number);
   aValue.SetArrayValue(arr, eCSSUnit_Calc);
-}
-
-static bool
-IsFiniteCalcNumber(float aValue)
-{
-  return !std::isnan(aValue) && !std::isinf(aValue);
 }
 
 static bool
@@ -352,12 +380,19 @@ GetCalcLengthTypedArithmeticExponent(const nsCSSValue& aValue,
 
     case eCSSUnit_Calc_Min:
     case eCSSUnit_Calc_Max:
-    case eCSSUnit_Calc_Clamp: {
+    case eCSSUnit_Calc_Clamp:
+    case eCSSUnit_Calc_Abs:
+    case eCSSUnit_Calc_Sign:
+    case eCSSUnit_Calc_Round_Nearest:
+    case eCSSUnit_Calc_Round_Up:
+    case eCSSUnit_Calc_Round_Down:
+    case eCSSUnit_Calc_Round_ToZero:
+    case eCSSUnit_Calc_Mod:
+    case eCSSUnit_Calc_Rem:
+    case eCSSUnit_Calc_Hypot:
+    case eCSSUnit_Calc_Atan2: {
       nsCSSValue::Array* array = aValue.GetArrayValue();
-      MOZ_ASSERT(aValue.GetUnit() != eCSSUnit_Calc_Clamp ||
-                 array->Count() == 3, "unexpected length");
-      MOZ_ASSERT(aValue.GetUnit() == eCSSUnit_Calc_Clamp ||
-                 array->Count() >= 1, "unexpected length");
+      MOZ_ASSERT(array->Count() >= 1, "unexpected length");
 
       int32_t exponent;
       if (!GetCalcLengthTypedArithmeticExponent(array->Item(0), exponent)) {
@@ -371,7 +406,8 @@ GetCalcLengthTypedArithmeticExponent(const nsCSSValue& aValue,
           return false;
         }
       }
-      aExponent = exponent;
+      aExponent = (aValue.GetUnit() == eCSSUnit_Calc_Sign ||
+                   aValue.GetUnit() == eCSSUnit_Calc_Atan2) ? 0 : exponent;
       return true;
     }
 
@@ -383,7 +419,7 @@ GetCalcLengthTypedArithmeticExponent(const nsCSSValue& aValue,
       break;
   }
 
-  if (aValue.IsLengthUnit()) {
+  if (aValue.IsLengthUnit() || aValue.GetUnit() == eCSSUnit_Percent) {
     aExponent = 1;
     return true;
   }
@@ -406,10 +442,15 @@ NormalizeCalcForVariant(nsCSSValue& aValue,
     float value = mozilla::css::ComputeCalc(aValue, ops);
 
     if (aPropertyVariantMask & VARIANT_INTEGER) {
-      if (!IsFiniteCalcNumber(value)) {
-        return false;
+      int32_t intValue;
+      if (mozilla::IsNaN(value)) {
+        intValue = 0;
+      } else if (mozilla::IsInfinite(value)) {
+        intValue = value > 0.0f ? INT32_MAX : INT32_MIN;
+      } else {
+        intValue = RoundFloatToCSSInteger(value);
       }
-      aValue.SetIntValue(RoundFloatToCSSInteger(value), eCSSUnit_Integer);
+      aValue.SetIntValue(intValue, eCSSUnit_Integer);
     } else if ((aPropertyVariantMask & VARIANT_OPACITY) &&
                aSawSpecialNumericValues) {
       WrapCalcNumberValue(aValue, value);
@@ -560,6 +601,10 @@ public:
                       uint32_t aLineNumber, // for error reporting
                       nsMediaList* aMediaList,
                       bool aHTMLMode);
+
+  // Parse a <container-condition> out of a string, for conditionText.
+  bool ParseContainerConditions(const nsAString& aBuffer,
+                                nsTArray<nsContainerConditionPair>* aConditions);
 
   bool ParseSourceSizeList(const nsAString& aBuffer,
                            nsIURI* aURI, // for error reporting
@@ -1036,10 +1081,14 @@ protected:
                          eMediaQuerySingleCondition };
   bool ParseMediaQuery(eMediaQueryType aMode, nsMediaQuery **aQuery,
                        bool *aHitStop);
-  bool ParseMediaQueryExpression(nsMediaQuery* aQuery);
+  bool ParseMediaQueryExpression(nsMediaQuery* aQuery,
+                                 bool aParenConsumed = false);
+  bool ParseRatioComponent(nsCSSValue& aValue);
   void ProcessImport(const nsString& aURLSpec,
                      nsMediaList* aMedia,
                      const nsString& aLayerName,
+                     nsTArray<nsString>& aLayerPath,
+                     const bool aIsAnonymousLayer,
                      RuleAppendFunc aAppendFunc,
                      void* aProcessData,
                      uint32_t aLineNumber,
@@ -1047,6 +1096,20 @@ protected:
   bool ParseGroupRule(css::GroupRule* aRule, RuleAppendFunc aAppendFunc,
                       void* aProcessData);
   bool ParseMediaRule(RuleAppendFunc aAppendFunc, void* aProcessData);
+  bool ParseContainerRule(RuleAppendFunc aAppendFunc, void* aProcessData);
+  already_AddRefed<nsContainerCondition> ParseContainerCondition();
+  already_AddRefed<nsContainerCondition> ParseContainerConditionAnd();
+  already_AddRefed<nsContainerCondition> ParseContainerConditionTerm();
+  // The nested parser that re-parses a style() body needs to reach
+  // ParseStyleQueryDeclaration.
+  friend class ::nsCSSParser;
+  already_AddRefed<nsContainerCondition> CreateStyleCondition(const nsAString& aText);
+  bool ParseStyleQueryDeclarationInner(ContainerStyleQuery& aQuery);
+  bool ParseStyleQueryDeclaration(const nsAString& aText,
+                                  ContainerStyleQuery& aQuery);
+  bool ParseContainerConditionList(nsTArray<nsContainerConditionPair>& aConditions);
+  // Captures the body of a style() query up to its closing parenthesis.
+  bool CaptureStyleQueryText(nsAutoString& aText);
   bool ParseMozDocumentRule(RuleAppendFunc aAppendFunc, void* aProcessData);
   bool ParseNameSpaceRule(RuleAppendFunc aAppendFunc, void* aProcessData);
   void ProcessNameSpace(const nsString& aPrefix,
@@ -1306,8 +1369,10 @@ protected:
                                          uint32_t& aVariantMask,
                                          bool *aHadFinalWS);
   bool ParseCalcTerm(nsCSSValue& aValue, uint32_t& aVariantMask);
-  bool ParseCalcMinMaxClampFunction(nsCSSValue& aValue,
+  bool ParseCalcMathFunction(nsCSSValue& aValue,
                                     uint32_t& aVariantMask);
+  inline bool ParseCalcAngleOrNumberRadians(double& aOutRad);
+  inline bool TryParseCalcNone();
   bool ParseCalcNumberExpressionValue(float& aValue);
   bool ParseCalcNumberFunction(nsCSSValue& aValue, uint32_t& aVariantMask);
   bool RequireWhitespace();
@@ -1392,6 +1457,7 @@ protected:
   bool ParseAlignJustifySelf(nsCSSPropertyID aPropID);
   // parsing 'align/justify-content' from the css-align spec
   bool ParseAlignJustifyContent(nsCSSPropertyID aPropID);
+  bool ParseColorScheme();
   bool ParsePlaceContent();
   bool ParsePlaceItems();
   bool ParsePlaceSelf();
@@ -1400,6 +1466,9 @@ protected:
   bool ParseRect(nsCSSPropertyID aPropID);
   bool ParseColumns();
   bool ParseContain(nsCSSValue& aValue);
+  bool ParseContainer();
+  bool ParseContainerType(nsCSSValue& aValue);
+  bool ParseContainerName(nsCSSValue& aValue);
   bool ParseContent();
   bool ParseCounterData(nsCSSPropertyID aPropID);
   bool ParseCursor();
@@ -1554,6 +1623,8 @@ protected:
                       const nsCSSPropertyID aPropIDs[], int32_t aNumIDs);
 
   CSSParseResult ParseColor(nsCSSValue& aValue);
+  CSSParseResult ParseLightDarkColor(nsCSSValue& aValue);
+  CSSParseResult ParseLightDarkImage(nsCSSValue& aValue, uint32_t aVariantMask);
   CSSParseResult ParseColorMixPercentage(float& aWeight);
 
   template<typename ComponentType>
@@ -1838,6 +1909,7 @@ protected:
   // places in CSSStyleSheet.cpp (e.g in insertRule, RebuildChildList).
   enum nsCSSSection {
     eCSSSection_Charset,
+    eCSSSection_EarlyLayers,
     eCSSSection_Import,
     eCSSSection_NameSpace,
     eCSSSection_General
@@ -1888,9 +1960,17 @@ protected:
   // are encountered in a property declaration in the @supports condition.
   bool mInSupportsCondition : 1;
 
+  // True while parsing a @container condition. Container-only features are
+  // rejected elsewhere, in particular in @media.
+  bool mInContainer;
+
   // True if we are somewhere within a @supports rule whose condition is
   // false.
   bool mInFailingSupportsRule : 1;
+
+  // True if we have parsed a layer block rule before any @import, such as:
+  // @layer <layer-name>? { ... }
+  bool mParsedLayerBlockRuleBeforeGeneral : 1;
 
   // True if we will suppress all parse errors (except unexpected EOFs).
   // This is used to prevent errors for declarations inside a failing
@@ -2008,7 +2088,9 @@ CSSParserImpl::CSSParserImpl()
     mHTMLMediaMode(false),
     mParsingCompoundProperty(false),
     mInSupportsCondition(false),
+    mInContainer(false),
     mInFailingSupportsRule(false),
+    mParsedLayerBlockRuleBeforeGeneral(false),
     mSuppressErrors(false),
     mSheetPrincipalRequired(true),
     mCalcAllowsTypedArithmetic(false),
@@ -3801,7 +3883,7 @@ CSSParserImpl::ParseAtRule(RuleAppendFunc aAppendFunc,
   if ((mSection <= eCSSSection_Charset) &&
       (mToken.mIdent.LowerCaseEqualsLiteral("charset"))) {
     parseFunc = &CSSParserImpl::ParseCharsetRule;
-    newSection = eCSSSection_Import;  // only one charset allowed
+    newSection = eCSSSection_EarlyLayers;  // only one charset allowed
 
   } else if ((mSection <= eCSSSection_Import) &&
              mToken.mIdent.LowerCaseEqualsLiteral("import")) {
@@ -3846,10 +3928,21 @@ CSSParserImpl::ParseAtRule(RuleAppendFunc aAppendFunc,
     parseFunc = &CSSParserImpl::ParseSupportsRule;
     newSection = eCSSSection_General;
 
+  } else if (mToken.mIdent.LowerCaseEqualsLiteral("container") &&
+             sContainerQueriesEnabled) {
+    parseFunc = &CSSParserImpl::ParseContainerRule;
+    newSection = eCSSSection_General;
+
   } else if (mToken.mIdent.LowerCaseEqualsLiteral("layer") &&
              sCascadeLayersEnabled) {
     parseFunc = &CSSParserImpl::ParseLayerRule;
-    newSection = eCSSSection_General;
+    // Layer statement rules are allowed before @import and @namespace,
+    // as long as they come after @charset (if present).
+    // If a @layer rule appears after an @import or @namespace rule,
+    // any following @import or @namespace rules will be ignored.
+    newSection = (!aInAtRule && mSection <= eCSSSection_EarlyLayers)
+      ? eCSSSection_EarlyLayers
+      : eCSSSection_General;
 
   } else if (mToken.mIdent.LowerCaseEqualsLiteral("counter-style")) {
     parseFunc = &CSSParserImpl::ParseCounterStyleRule;
@@ -3871,10 +3964,19 @@ CSSParserImpl::ParseAtRule(RuleAppendFunc aAppendFunc,
     REPORT_UNEXPECTED_TOKEN(PEGroupRuleNestedAtRule);
   }
 
+  mParsedLayerBlockRuleBeforeGeneral = false;
   if (unnestable || !(this->*parseFunc)(aAppendFunc, aData)) {
+    mParsedLayerBlockRuleBeforeGeneral = false;
     // Skip over invalid at rule, don't advance section
     OUTPUT_ERROR();
     return SkipAtRule(aInAtRule);
+  }
+
+  // Since we encountered a layer block rule early, subsequent
+  // @import and @namespace rules will be ignored.
+  if (mParsedLayerBlockRuleBeforeGeneral) {
+    newSection = eCSSSection_General;
+    mParsedLayerBlockRuleBeforeGeneral = false;
   }
 
   // Nested @-rules don't affect the top-level rule chain requirement
@@ -3982,6 +4084,7 @@ CSSParserImpl::ParseMediaQuery(eMediaQueryType aQueryType,
   } else {
     nsCOMPtr<nsIAtom> mediaType;
     bool gotNotOrOnly = false;
+    bool typeOmitted = false;
     for (;;) {
       if (!GetToken(true)) {
         REPORT_UNEXPECTED_EOF(PEGatherMediaEOF);
@@ -4012,8 +4115,36 @@ CSSParserImpl::ParseMediaQuery(eMediaQueryType aQueryType,
         // valid media type
         break;
       }
+      // The media type may be omitted after "not"/"only", as in
+      // "@container not (width > 400px)".  Peek at the next token: a "("
+      // means the condition starts right here and there is no type to read.
+      if (gotNotOrOnly) {
+        if (!GetToken(true)) {
+          REPORT_UNEXPECTED_EOF(PEGatherMediaEOF);
+          return false;
+        }
+        if (eCSSToken_Symbol == mToken.mType && mToken.mSymbol == '(') {
+          typeOmitted = true;
+          break;
+        }
+        UngetToken();
+      }
     }
-    query->SetType(mediaType);
+
+    if (typeOmitted) {
+      // We got an expression without a media type.  Leave the "(" in place
+      // for ParseMediaQueryExpression and parse the first expression here,
+      // exactly as the type-less branch above does.
+      UngetToken();
+      query->SetType(nsGkAtoms::all);
+      query->SetTypeOmitted();
+      if (!ParseMediaQueryExpression(query)) {
+        OUTPUT_ERROR();
+        query->SetHadUnknownExpression();
+      }
+    } else {
+      query->SetType(mediaType);
+    }
   }
 
   for (;;) {
@@ -4101,15 +4232,42 @@ CSSParserImpl::GatherMedia(nsMediaList* aMedia,
 }
 
 bool
-CSSParserImpl::ParseMediaQueryExpression(nsMediaQuery* aQuery)
+CSSParserImpl::ParseRatioComponent(nsCSSValue& aValue)
 {
-  if (!ExpectSymbol('(', true)) {
-    REPORT_UNEXPECTED_TOKEN(PEMQExpectedExpressionStart);
+  if (!GetToken(true)) {
     return false;
   }
-  if (! GetToken(true)) {
-    REPORT_UNEXPECTED_EOF(PEMQExpressionEOF);
+
+  if (mToken.mType != eCSSToken_Number) {
+    UngetToken();
     return false;
+  }
+
+  // <ratio> components are non-negative (Media Queries 4).  Note that
+  // negative values tokenize as a Number with a sign, so this also
+  // catches "-1".
+  if (mToken.mNumber < 0.0f) {
+    UngetToken();
+    return false;
+  }
+
+  aValue.SetFloatValue(mToken.mNumber, eCSSUnit_Number);
+  return true;
+}
+
+bool
+CSSParserImpl::ParseMediaQueryExpression(nsMediaQuery* aQuery,
+                                         bool aParenConsumed)
+{
+  if (!aParenConsumed) {
+    if (!ExpectSymbol('(', true)) {
+      REPORT_UNEXPECTED_TOKEN(PEMQExpectedExpressionStart);
+      return false;
+    }
+    if (!GetToken(true)) {
+      REPORT_UNEXPECTED_EOF(PEMQExpressionEOF);
+      return false;
+    }
   }
   if (eCSSToken_Ident != mToken.mType) {
     REPORT_UNEXPECTED_TOKEN(PEMQExpectedFeatureName);
@@ -4118,12 +4276,11 @@ CSSParserImpl::ParseMediaQueryExpression(nsMediaQuery* aQuery)
     return false;
   }
 
-  nsMediaExpression *expr = aQuery->NewExpression();
-
   // case insensitive from CSS - must be lower cased
   nsContentUtils::ASCIIToLower(mToken.mIdent);
   nsDependentString featureString(mToken.mIdent, 0);
   uint8_t satisfiedReqFlags = 0;
+  nsMediaExpression::Range range = nsMediaExpression::eEqual;
 
   // Strip off "-webkit-" prefix from featureString:
   if (sWebkitPrefixedAliasesEnabled &&
@@ -4134,16 +4291,17 @@ CSSParserImpl::ParseMediaQueryExpression(nsMediaQuery* aQuery)
   if (sWebkitDevicePixelRatioEnabled) {
     satisfiedReqFlags |= nsMediaFeature::eWebkitDevicePixelRatioPrefEnabled;
   }
+  if (mInContainer) {
+    satisfiedReqFlags |= nsMediaFeature::eContainerQueryOnly;
+  }
 
   // Strip off "min-"/"max-" prefix from featureString:
   if (StringBeginsWith(featureString, NS_LITERAL_STRING("min-"))) {
-    expr->mRange = nsMediaExpression::eMin;
+    range = nsMediaExpression::eMin;
     featureString.Rebind(featureString, 4);
   } else if (StringBeginsWith(featureString, NS_LITERAL_STRING("max-"))) {
-    expr->mRange = nsMediaExpression::eMax;
+    range = nsMediaExpression::eMax;
     featureString.Rebind(featureString, 4);
-  } else {
-    expr->mRange = nsMediaExpression::eEqual;
   }
 
   nsCOMPtr<nsIAtom> mediaFeatureAtom = NS_Atomize(featureString);
@@ -4162,6 +4320,10 @@ CSSParserImpl::ParseMediaQueryExpression(nsMediaQuery* aQuery)
     SkipUntil(')');
     return false;
   }
+  // The expression is only worth keeping once the feature resolved; creating
+  // it up front leaves a half-built entry behind on an unknown feature name.
+  nsMediaExpression* expr = aQuery->NewExpression();
+  expr->mRange = range;
   expr->mFeature = feature;
 
   if (!GetToken(true) || mToken.IsSymbol(')')) {
@@ -4233,15 +4395,33 @@ CSSParserImpl::ParseMediaQueryExpression(nsMediaQuery* aQuery)
       break;
     case nsMediaFeature::eInteger:
     case nsMediaFeature::eBoolInteger:
-      rv = ParseNonNegativeInteger(expr->mValue);
-      // Enforce extra restrictions for eBoolInteger
-      if (rv &&
-          feature->mValueType == nsMediaFeature::eBoolInteger &&
-          expr->mValue.GetIntValue() > 1)
-        rv = false;
+      {
+        CSSParseResult result =
+          ParseNonNegativeVariant(expr->mValue, VARIANT_INTEGER, nullptr);
+        if (result == CSSParseResult::Error) {
+          // The failing calc() parse already consumed the closing paren, so the
+          // shared SkipUntil(')') below would skip past it.
+          REPORT_UNEXPECTED(PEMQExpectedFeatureValue);
+          return false;
+        }
+        rv = result == CSSParseResult::Ok;
+        // Enforce extra restrictions for eBoolInteger
+        if (rv &&
+            feature->mValueType == nsMediaFeature::eBoolInteger &&
+            expr->mValue.GetIntValue() > 1)
+          rv = false;
+      }
       break;
     case nsMediaFeature::eFloat:
-      rv = ParseNonNegativeNumber(expr->mValue);
+      {
+        CSSParseResult result =
+          ParseNonNegativeVariant(expr->mValue, VARIANT_NUMBER, nullptr);
+        if (result == CSSParseResult::Error) {
+          REPORT_UNEXPECTED(PEMQExpectedFeatureValue);
+          return false;
+        }
+        rv = result == CSSParseResult::Ok;
+      }
       break;
     case nsMediaFeature::eIntRatio:
       {
@@ -4257,6 +4437,22 @@ CSSParserImpl::ParseMediaQueryExpression(nsMediaQuery* aQuery)
              ExpectSymbol('/', true) &&
              ParseSingleTokenVariant(a->Item(1), VARIANT_INTEGER, nullptr) &&
              a->Item(1).GetIntValue() > 0;
+      }
+      break;
+    case nsMediaFeature::eFloatRatio:
+      {
+        // <ratio> = <number [0,inf]> [ / <number [0,inf]> ]?
+        // The denominator defaults to 1 when the '/' is absent.
+        RefPtr<nsCSSValue::Array> a = nsCSSValue::Array::Create(2);
+        expr->mValue.SetArrayValue(a, eCSSUnit_Array);
+        rv = ParseRatioComponent(a->Item(0));
+        if (rv) {
+          if (ExpectSymbol('/', true)) {
+            rv = ParseRatioComponent(a->Item(1));
+          } else {
+            a->Item(1).SetFloatValue(1.0f, eCSSUnit_Number);
+          }
+        }
       }
       break;
     case nsMediaFeature::eResolution:
@@ -4298,7 +4494,23 @@ CSSParserImpl::ParseMediaQueryExpression(nsMediaQuery* aQuery)
   return true;
 }
 
-// Parse a CSS2 import rule: "@import STRING | URL [medium [, medium]]"
+static MOZ_ALWAYS_INLINE bool
+IsReservedLayerIdent(const nsAString& aIdent)
+{
+  return aIdent.LowerCaseEqualsLiteral("initial") ||
+         aIdent.LowerCaseEqualsLiteral("inherit") ||
+         aIdent.LowerCaseEqualsLiteral("unset") ||
+         aIdent.LowerCaseEqualsLiteral("revert") ||
+         aIdent.LowerCaseEqualsLiteral("revert-layer");
+}
+
+// Parse a CSS Cascade 5 import rule:
+// @import [ <url> | <string> ]
+//         [ layer | layer(<layer-name>) ]?
+//         <import-conditions> ;
+// <import-conditions> = [ supports( [ <supports-condition> | <declaration> ] ) ]?
+//                       <media-query-list>?
+// TODO: <supports-condition> is not yet supported.
 bool
 CSSParserImpl::ParseImportRule(RuleAppendFunc aAppendFunc, void* aData)
 {
@@ -4310,6 +4522,59 @@ CSSParserImpl::ParseImportRule(RuleAppendFunc aAppendFunc, void* aData)
       !ParseURLOrString(url)) {
     REPORT_UNEXPECTED_TOKEN(PEImportNotURI);
     return false;
+  }
+
+  bool isAnonymousLayer = false;
+  nsString layerName;
+  nsTArray<nsString> layerPath;
+  {
+    nsAutoCSSParserInputStateRestorer restorer(this);
+    if (GetToken(true)) {
+      if (mToken.mType == eCSSToken_Function &&
+          mToken.mIdent.LowerCaseEqualsLiteral("layer") &&
+          sCascadeLayersEnabled) {
+        bool validLayer = false;
+        if (GetToken(true) &&
+            mToken.mType == eCSSToken_Ident &&
+            !IsReservedLayerIdent(mToken.mIdent)) {
+          layerName.Append(mToken.mIdent);
+          layerPath.AppendElement(mToken.mIdent);
+          validLayer = true;
+          while (GetToken(false)) {
+            if (mToken.mType == eCSSToken_Symbol && '.' == mToken.mSymbol) {
+              if (!GetToken(false) ||
+                  mToken.mType != eCSSToken_Ident ||
+                  IsReservedLayerIdent(mToken.mIdent)) {
+                validLayer = false;
+                break;
+              }
+              layerName.Append('.');
+              layerName.Append(mToken.mIdent);
+              layerPath.AppendElement(mToken.mIdent);
+            } else {
+              UngetToken();
+              break;
+            }
+          }
+          if (validLayer && !ExpectSymbol(')', true)) {
+            validLayer = false;
+          }
+        }
+        if (validLayer) {
+          restorer.DoNotRestore();
+        } else {
+          // Invalid layer() declaration: backtrack and let GatherMedia parse
+          // it as a <general-enclosed> media query.
+          layerName.Truncate();
+          layerPath.Clear();
+        }
+      } else if (mToken.mType == eCSSToken_Ident &&
+                 mToken.mIdent.LowerCaseEqualsLiteral("layer") &&
+                 sCascadeLayersEnabled) {
+        isAnonymousLayer = true;
+        restorer.DoNotRestore();
+      }
+    }
   }
 
   if (!ExpectSymbol(';', true)) {
@@ -4325,10 +4590,15 @@ CSSParserImpl::ParseImportRule(RuleAppendFunc aAppendFunc, void* aData)
     NS_ASSERTION(media->Length() != 0, "media list must be nonempty");
   }
 
-  // FIXME: Layer functions inside @import declarations are treated as an error.
-  nsAutoString layerName;
-
-  ProcessImport(url, media, layerName, aAppendFunc, aData, linenum, colnum);
+  ProcessImport(url,
+                media,
+                layerName,
+                layerPath,
+                isAnonymousLayer,
+                aAppendFunc,
+                aData,
+                linenum,
+                colnum);
   return true;
 }
 
@@ -4336,15 +4606,20 @@ void
 CSSParserImpl::ProcessImport(const nsString& aURLSpec,
                              nsMediaList* aMedia,
                              const nsString& aLayerName,
+                             nsTArray<nsString>& aLayerPath,
+                             const bool aIsAnonymousLayer,
                              RuleAppendFunc aAppendFunc,
                              void* aData,
                              uint32_t aLineNumber,
                              uint32_t aColumnNumber)
 {
-  RefPtr<css::ImportRule> rule = new css::ImportRule(aMedia, aURLSpec,
-                                                       aLayerName,
-                                                       aLineNumber,
-                                                       aColumnNumber);
+  RefPtr<css::ImportRule> rule = new css::ImportRule(aMedia,
+                                                     aURLSpec,
+                                                     aLayerName,
+                                                     aLayerPath,
+                                                     aIsAnonymousLayer,
+                                                     aLineNumber,
+                                                     aColumnNumber);
   (*aAppendFunc)(rule, aData);
 
   // Diagnose bad URIs even if we don't have a child loader.
@@ -4429,6 +4704,501 @@ CSSParserImpl::ParseMediaRule(RuleAppendFunc aAppendFunc, void* aData)
   }
 
   return false;
+}
+
+// Keywords that can start a <container-condition>, so they can't be a
+// <container-name>.  A condition legitimately begins with one of these, so
+// they have to be handed on to the condition parser instead of rejected.
+static bool
+IsConditionStartKeyword(const nsAString& aIdent)
+{
+  return aIdent.LowerCaseEqualsLiteral("and") ||
+         aIdent.LowerCaseEqualsLiteral("not") ||
+         aIdent.LowerCaseEqualsLiteral("or");
+}
+
+// <container-name> is a <custom-ident> excluding 'none', so the CSS-wide
+// keywords and 'default' can't be a name either.  None of these can start a
+// condition, so hitting one makes the whole prelude invalid.
+static bool
+IsReservedContainerName(const nsAString& aIdent)
+{
+  return aIdent.LowerCaseEqualsLiteral("none") ||
+         aIdent.LowerCaseEqualsLiteral("default") ||
+         aIdent.LowerCaseEqualsLiteral("inherit") ||
+         aIdent.LowerCaseEqualsLiteral("initial") ||
+         aIdent.LowerCaseEqualsLiteral("unset") ||
+         aIdent.LowerCaseEqualsLiteral("revert") ||
+         aIdent.LowerCaseEqualsLiteral("revert-layer");
+}
+
+// Capture the body of a style() query up to its closing parenthesis, rebuilt
+// from tokens with single spaces.  Good enough for the "--x > 0" forms; a
+// faithful re-serialisation would need the source slice.
+bool
+CSSParserImpl::CaptureStyleQueryText(nsAutoString& aText)
+{
+  uint32_t depth = 1;
+  for (;;) {
+    if (!GetToken(true)) {
+      return false;
+    }
+    if (mToken.IsSymbol('(')) {
+      ++depth;
+    } else if (mToken.IsSymbol(')')) {
+      if (--depth == 0) {
+        return true;
+      }
+    }
+    if (mToken.mType == eCSSToken_Whitespace) {
+      continue;
+    }
+    if (!aText.IsEmpty()) {
+      aText.Append(' ');
+    }
+    switch (mToken.mType) {
+      case eCSSToken_Ident:
+      case eCSSToken_Function:
+        aText.Append(mToken.mIdent);
+        break;
+      case eCSSToken_Hash:
+        aText.Append('#');
+        aText.Append(mToken.mIdent);
+        break;
+      case eCSSToken_Dimension:
+        aText.AppendFloat(mToken.mNumber);
+        aText.Append(mToken.mIdent);
+        break;
+      case eCSSToken_Percentage:
+        aText.AppendFloat(mToken.mNumber);
+        aText.Append('%');
+        break;
+      case eCSSToken_Number:
+        aText.AppendFloat(mToken.mNumber);
+        break;
+      case eCSSToken_Symbol:
+        aText.Append(mToken.mSymbol);
+        break;
+      default:
+        // Strings, urls and anything else are rare inside style(); fall back to
+        // the ident text where there is one.
+        if (!mToken.mIdent.IsEmpty()) {
+          aText.Append(mToken.mIdent);
+        }
+        break;
+    }
+  }
+}
+
+// Parse a container rule: "@container [<container-name>] <container-condition>
+// { ... }"
+bool
+CSSParserImpl::ParseContainerRule(RuleAppendFunc aAppendFunc, void* aData)
+{
+  uint32_t linenum, colnum;
+  if (!GetNextTokenLocation(true, &linenum, &colnum)) {
+    return false;
+  }
+
+  nsTArray<nsContainerConditionPair> conditions;
+  if (!ParseContainerConditionList(conditions)) {
+    return false;
+  }
+
+  RefPtr<css::MediaRule> rule = new css::MediaRule(linenum, colnum);
+  if (!ParseGroupRule(rule, aAppendFunc, aData)) {
+    return false;
+  }
+
+  rule->SetContainerQueries(conditions);
+
+  ContainerStampData stamp(conditions);
+  rule->EnumerateRulesForwards(StampContainerCondition, &stamp);
+  return true;
+}
+
+// <container-rule> = <container-condition>#
+// <container-condition> = [<container-name>? <container-query>?]
+// Both parts of a pair are optional, so "@container Name {}" and
+// "@container {}" are valid.  Leaves the scanner on the '{' or on EOF.
+bool
+CSSParserImpl::ParseContainerConditionList(
+    nsTArray<nsContainerConditionPair>& aConditions)
+{
+  AutoRestore<bool> autoRestore(mInContainer);
+  mInContainer = true;
+
+  for (;;) {
+    nsContainerConditionPair pair;
+
+    if (!GetToken(true)) {
+      return false;
+    }
+    if (eCSSToken_Ident == mToken.mType) {
+      if (IsReservedContainerName(mToken.mIdent)) {
+        return false;
+      }
+      if (IsConditionStartKeyword(mToken.mIdent)) {
+        if (!mToken.mIdent.LowerCaseEqualsLiteral("not")) {
+          return false;
+        }
+        // Leave "not" for the condition parser.
+        UngetToken();
+      } else {
+        pair.mName = mToken.mIdent;
+      }
+    } else {
+      // Neither a name nor a keyword: either a condition opening with '(',
+      // or the end of the prelude.  Let the peek below decide.
+      UngetToken();
+    }
+
+    if (!GetToken(true)) {
+      return false;
+    }
+    if (!mToken.IsSymbol(',') && !mToken.IsSymbol('{')) {
+      UngetToken();
+      pair.mCondition = ParseContainerCondition();
+      if (!pair.mCondition) {
+        return false;
+      }
+      if (!GetToken(true)) {
+        return false;
+      }
+    }
+
+    if (!aConditions.AppendElement(pair)) {
+      return false;
+    }
+    if (mToken.IsSymbol('{')) {
+      UngetToken();  // the caller's ExpectSymbol('{') wants it back
+      return true;
+    }
+    // ',' -- another pair follows.
+  }
+}
+
+// Parse a whole <container-rule> prelude out of a string, for conditionText.
+bool
+CSSParserImpl::ParseContainerConditions(
+    const nsAString& aBuffer, nsTArray<nsContainerConditionPair>* aConditions)
+{
+  aConditions->Clear();
+
+  nsCSSScanner scanner(aBuffer, 0);
+  css::ErrorReporter reporter(scanner, mSheet, mChildLoader, nullptr);
+  InitScanner(scanner, reporter, nullptr, nullptr, nullptr);
+
+  AutoRestore<bool> inContainer(mInContainer);
+  mInContainer = true;
+
+  bool ok = ParseContainerConditionList(*aConditions) && !GetToken(true);
+
+  if (!ok) {
+    aConditions->Clear();
+    CLEAR_ERROR();
+  }
+
+  ReleaseScanner();
+  return ok;
+}
+
+// <container-condition> = not <query-in-parens>
+//                      | <query-in-parens> [ [and <query-in-parens>]* |
+//                                            [or <query-in-parens>]* ]
+// and binds tighter than or, which is lenient but never changes the meaning of
+// a well-formed condition.
+already_AddRefed<nsContainerCondition>
+CSSParserImpl::ParseContainerCondition()
+{
+  RefPtr<nsContainerCondition> first = ParseContainerConditionAnd();
+  if (!first) {
+    return nullptr;
+  }
+
+  if (!GetToken(true)) {
+    return first.forget();
+  }
+  if (eCSSToken_Ident != mToken.mType ||
+      !mToken.mIdent.LowerCaseEqualsLiteral("or")) {
+    UngetToken();
+    return first.forget();
+  }
+
+  nsTArray<RefPtr<nsContainerCondition>> operands;
+  operands.AppendElement(first);
+  for (;;) {
+    RefPtr<nsContainerCondition> next = ParseContainerConditionAnd();
+    if (!next) {
+      return nullptr;
+    }
+    operands.AppendElement(next);
+    if (!GetToken(true)) {
+      break;
+    }
+    if (eCSSToken_Ident != mToken.mType ||
+        !mToken.mIdent.LowerCaseEqualsLiteral("or")) {
+      UngetToken();
+      break;
+    }
+  }
+  return nsContainerCondition::CreateJunction(nsContainerCondition::eOr,
+                                              operands);
+}
+
+already_AddRefed<nsContainerCondition>
+CSSParserImpl::ParseContainerConditionAnd()
+{
+  nsTArray<RefPtr<nsContainerCondition>> operands;
+  for (;;) {
+    RefPtr<nsContainerCondition> term = ParseContainerConditionTerm();
+    if (!term) {
+      return nullptr;
+    }
+    operands.AppendElement(term);
+    if (!GetToken(true)) {
+      break;
+    }
+    if (eCSSToken_Ident != mToken.mType ||
+        !mToken.mIdent.LowerCaseEqualsLiteral("and")) {
+      UngetToken();
+      break;
+    }
+  }
+  return nsContainerCondition::CreateJunction(nsContainerCondition::eAnd,
+                                              operands);
+}
+
+// <query-in-parens> = ( <container-condition> ) | <size-feature>
+already_AddRefed<nsContainerCondition>
+CSSParserImpl::ParseContainerConditionTerm()
+{
+  if (!GetToken(true)) {
+    return nullptr;
+  }
+
+  // "style(" arrives as a function token, so the "(" is already consumed and
+  // CaptureStyleQueryText starts inside the body.
+  if (eCSSToken_Function == mToken.mType &&
+      mToken.mIdent.LowerCaseEqualsLiteral("style")) {
+    nsAutoString text;
+    if (!CaptureStyleQueryText(text)) {
+      return nullptr;
+    }
+    return CreateStyleCondition(text);
+  }
+
+  if (eCSSToken_Ident == mToken.mType) {
+    if (mToken.mIdent.LowerCaseEqualsLiteral("not")) {
+      RefPtr<nsContainerCondition> operand = ParseContainerConditionTerm();
+      if (!operand) {
+        return nullptr;
+      }
+      return nsContainerCondition::CreateNot(operand.forget());
+    }
+    // style(...) is a leaf whose body is kept as written.  No lookahead is
+    // needed: "style" cannot be anything else at this position.
+    if (mToken.mIdent.LowerCaseEqualsLiteral("style")) {
+      if (!ExpectSymbol('(', true)) {
+        return nullptr;
+      }
+      nsAutoString text;
+      if (!CaptureStyleQueryText(text)) {
+        return nullptr;
+      }
+      return CreateStyleCondition(text);
+    }
+  }
+
+  if (!mToken.IsSymbol('(')) {
+    UngetToken();
+    return nullptr;
+  }
+
+  // A '(' or a "not" straight after the one just read means the outer one
+  // wrapped a whole condition; otherwise this '(' opens a size feature and the
+  // expression parser must not expect a '(' of its own.
+  if (!GetToken(true)) {
+    return nullptr;
+  }
+  const bool nested = mToken.IsSymbol('(') ||
+                      (eCSSToken_Ident == mToken.mType &&
+                       mToken.mIdent.LowerCaseEqualsLiteral("not"));
+  // style(...) is a leaf whose body is kept as written.  "style" is a reserved
+  // function name here, so no lookahead is needed to tell it from a feature.
+  if ((eCSSToken_Ident == mToken.mType ||
+       eCSSToken_Function == mToken.mType) &&
+      mToken.mIdent.LowerCaseEqualsLiteral("style")) {
+    // Only the ident form still has its "(" on the scanner.
+    const bool parenConsumed = (eCSSToken_Function == mToken.mType);
+    GetToken(true);                       // consume the peeked "style"
+    if (!parenConsumed && !ExpectSymbol('(', true)) {
+      return nullptr;
+    }
+    nsAutoString text;
+    if (!CaptureStyleQueryText(text)) {
+      return nullptr;
+    }
+    return CreateStyleCondition(text);
+  }
+  if (nested) {
+    // A group, not a term: it may contain and/or, so it needs the full parser.
+    // The peeked '(' (or "not") goes back on the scanner for it to read.
+    UngetToken();
+    RefPtr<nsContainerCondition> inner = ParseContainerCondition();    if (!inner) {
+      return nullptr;
+    }
+    if (!ExpectSymbol(')', true)) {
+      return nullptr;
+    }
+    return inner.forget();
+  }
+
+  // The leaf stays with ParseMediaQueryExpression, so eContainerQueryOnly,
+  // range syntax and the min-/max- rejection keep living in one place.  The
+  // feature name is deliberately left consumed: aParenConsumed means the
+  // expression parser takes it from mToken instead of reading it, so ungetting
+  // it as well would hand it to the parser's *next* GetToken.
+  nsMediaQuery query;
+  query.SetType(nsGkAtoms::all);
+  query.SetTypeOmitted();
+  if (!ParseMediaQueryExpression(&query, true) || query.Expressions().IsEmpty()) {
+    return nullptr;
+  }
+  return nsContainerCondition::CreateFeature(query.Expressions().LastElement());
+}
+
+// Turn a captured style() body into a condition.  The capture has already
+// consumed the source and rebuilt it with single spaces, so the body is
+// re-parsed here as a declaration instead of being trusted as a serialisation.
+// A body that is not exactly one declaration fails the term, which drops the
+// rule as a parse error would, rather than leaving a leaf that never matches.
+already_AddRefed<nsContainerCondition>
+CSSParserImpl::CreateStyleCondition(const nsAString& aText)
+{
+  ContainerStyleQuery query;
+  nsCSSParser parser;
+  if (!parser.ParseStyleQueryDeclaration(aText, query)) {
+    return nullptr;
+  }
+  return nsContainerCondition::CreateStyle(aText, query);
+}
+
+bool
+CSSParserImpl::ParseStyleQueryDeclarationInner(ContainerStyleQuery& aQuery)
+{
+  if (!GetToken(true) || eCSSToken_Ident != mToken.mType) {
+    return false;
+  }
+  aQuery.mName = mToken.mIdent;
+
+  if (nsCSSProps::IsCustomPropertyName(aQuery.mName)) {
+    aQuery.mProperty = eCSSPropertyExtra_variable;
+    if (!ExpectSymbol(':', true)) {
+      aQuery.mHasValue = false;
+      return true;
+    }
+    return ParseVariableDeclaration(&aQuery.mValueType, aQuery.mValueText);
+  }
+
+  const nsCSSPropertyID propID = LookupEnabledProperty(aQuery.mName);
+  if (eCSSProperty_UNKNOWN == propID || nsCSSProps::IsShorthand(propID)) {
+    return false;
+  }
+  aQuery.mProperty = propID;
+  if (!ExpectSymbol(':', true)) {
+    aQuery.mHasValue = false;
+    return true;
+  }
+  return CSSParseResult::Ok == ParseSingleValueProperty(aQuery.mValue, propID);
+}
+
+// Try to read the range form of a style query, "--x > 0".  The captured body
+// is a plain token string, so this scans the string instead of the scanner.
+// A top-level ':' anywhere before an operator means the declaration form wins
+// and this declines.
+static bool
+ParseStyleQueryRange(const nsAString& aText, ContainerStyleQuery& aQuery)
+{
+  const char16_t* chars = aText.BeginReading();
+  const uint32_t length = aText.Length();
+
+  uint32_t i = 0;
+  while (i < length && chars[i] == ' ') {
+    ++i;
+  }
+  const uint32_t nameStart = i;
+  while (i < length && chars[i] != ' ' && chars[i] != '<' &&
+         chars[i] != '>' && chars[i] != '=' && chars[i] != ':') {
+    ++i;
+  }
+  if (i == length || chars[i] == ':') {
+    return false;
+  }
+
+  const nsDependentSubstring name(Substring(aText, nameStart, i - nameStart));
+  if (!nsCSSProps::IsCustomPropertyName(name)) {
+    return false;
+  }
+
+  ContainerStyleQuery::StyleQueryOperator op;
+  if (chars[i] == '=') {
+    op = ContainerStyleQuery::eEquals;
+    ++i;
+  } else {
+    const bool less = chars[i] == '<';
+    ++i;
+    if (i < length && chars[i] == '=') {
+      op = less ? ContainerStyleQuery::eLessThanEqual
+                : ContainerStyleQuery::eGreaterThanEqual;
+      ++i;
+    } else {
+      op = less ? ContainerStyleQuery::eLessThan
+                : ContainerStyleQuery::eGreaterThan;
+    }
+  }
+
+  while (i < length && chars[i] == ' ') {
+    ++i;
+  }
+  if (i == length) {
+    return false;
+  }
+
+  aQuery.mName = name;
+  aQuery.mProperty = eCSSPropertyExtra_variable;
+  aQuery.mValueType = CSSVariableDeclarations::eTokenStream;
+  aQuery.mValueText = Substring(aText, i);
+  aQuery.mOperator = op;
+  return true;
+}
+
+bool
+CSSParserImpl::ParseStyleQueryDeclaration(const nsAString& aText,
+                                          ContainerStyleQuery& aQuery)
+{
+  if (ParseStyleQueryRange(aText, aQuery)) {
+    return true;
+  }
+
+  // The capture consumed the source, so the text needs a scanner of its own.
+  nsCSSScanner scanner(aText, 0);
+  css::ErrorReporter reporter(scanner, mSheet, mChildLoader, nullptr);
+  InitScanner(scanner, reporter, nullptr, nullptr, nullptr);
+  mSection = eCSSSection_General;
+
+  bool ok = ParseStyleQueryDeclarationInner(aQuery);
+  if (ok && mHavePushBack && mToken.IsSymbol('!')) {
+    // "!important" is legal and means nothing here.
+    GetToken(true);
+    GetToken(true);
+  }
+  // Exactly one declaration: anything left over means the body held more.
+  if (ok && GetToken(true)) {
+    ok = false;
+  }
+  ReleaseScanner();
+  return ok;
 }
 
 // Parse a @-moz-document rule.  This is like an @media rule, but instead
@@ -4856,11 +5626,22 @@ CSSParserImpl::ParseFontFeatureValueSet(nsCSSFontFeatureValuesRule
     AutoTArray<uint32_t,4>   featureSelectors;
 
     nsCSSValue intValue;
-    while (ParseNonNegativeInteger(intValue)) {
+    CSSParseResult valueResult;
+    while ((valueResult = ParseNonNegativeVariant(intValue, VARIANT_INTEGER, nullptr)) ==
+           CSSParseResult::Ok) {
       featureSelectors.AppendElement(uint32_t(intValue.GetIntValue()));
     }
 
     int32_t numValues = featureSelectors.Length();
+
+    if (valueResult == CSSParseResult::Error) {
+      REPORT_UNEXPECTED_TOKEN(PEFFVExpectedValue);
+      OUTPUT_ERROR();
+      if (!SkipDeclaration(true)) {
+        break;
+      }
+      continue;
+    }
 
     if (numValues == 0) {
       REPORT_UNEXPECTED_TOKEN(PEFFVExpectedValue);
@@ -5657,65 +6438,52 @@ CSSParserImpl::ParseLayerRule(RuleAppendFunc aAppendFunc, void* aProcessData)
   // followed by a "{", which indicates an anonymous layer.
   bool isStatement = false;
   if (tk->mType == eCSSToken_Ident) {
-    name.Assign(tk->mIdent);
-    path.AppendElement(tk->mIdent);
-
-    bool parsing = true;
-    bool expectIdent = false;
-    while (parsing) {
-      if (!GetToken(true)) {
+    for (;;) {
+      if (tk->mType != eCSSToken_Ident || IsReservedLayerIdent(tk->mIdent)) {
         return false;
       }
+      name.Assign(tk->mIdent);
+      path.AppendElement(tk->mIdent);
 
-      switch (tk->mType) {
-        case eCSSToken_Symbol: {
-          if ('.' == tk->mSymbol) {
-            expectIdent = true;
-            if (!name.IsEmpty()) {
-              name.Append(tk->mSymbol);
-              continue;
-            }
-            parsing = false;
-            break;
-          } else if (',' == tk->mSymbol || ';' == tk->mSymbol || '{' == tk->mSymbol) {
-            if (expectIdent) {
-              parsing = false;
-              break;
-            }
-            nameList.AppendElement(name);
-            pathList.AppendElement(path);
-            if ('{' == tk->mSymbol) {
-              if (nameList.Length() > 1) {
-                return false;
-              }
-              parsing = false;
-              break;
-            } else if (';' == tk->mSymbol) {
-              isStatement = true;
-              parsing = false;
-              break;
-            }
-            name.Truncate();
-            path.Clear();
-            expectIdent = true;
-            continue;
+      while (GetToken(false)) {
+        if (tk->mType == eCSSToken_Symbol && '.' == tk->mSymbol) {
+          if (!GetToken(false) ||
+              tk->mType != eCSSToken_Ident ||
+              IsReservedLayerIdent(tk->mIdent)) {
+            return false;
           }
-        }
-        case eCSSToken_Ident: {
-          expectIdent = false;
+          name.Append('.');
           name.Append(tk->mIdent);
           path.AppendElement(tk->mIdent);
+        } else {
+          UngetToken();
           break;
         }
-        default: {
+      }
+
+      nameList.AppendElement(name);
+      pathList.AppendElement(path);
+
+      if (!GetToken(true) || tk->mType != eCSSToken_Symbol) {
+        return false;
+      }
+      if ('{' == tk->mSymbol) {
+        if (nameList.Length() > 1) {
           return false;
         }
+        break;
+      } else if (';' == tk->mSymbol) {
+        isStatement = true;
+        break;
+      } else if (',' == tk->mSymbol) {
+        name.Truncate();
+        path.Clear();
+        if (!GetToken(true)) {
+          return false;
+        }
+      } else {
+        return false;
       }
-    }
-
-    if (expectIdent) {
-      UngetToken();
-      return false;
     }
   } else if (tk->mType == eCSSToken_Symbol) {
     if ('{' != tk->mSymbol) {
@@ -5731,6 +6499,10 @@ CSSParserImpl::ParseLayerRule(RuleAppendFunc aAppendFunc, void* aProcessData)
       new CSSLayerStatementRule(nameList, pathList, linenum, colnum);
     (*aAppendFunc)(rule, aProcessData);
     return true;
+  }
+
+  if (mSection <= eCSSSection_Import) {
+    mParsedLayerBlockRuleBeforeGeneral = true;
   }
 
   UngetToken();
@@ -5986,9 +6758,15 @@ CSSParserImpl::ParseCounterDescriptorValue(nsCSSCounterDesc aDescID,
 
     case eCSSCounterDesc_Pad: {
       nsCSSValue width, symbol;
-      bool hasWidth = ParseNonNegativeInteger(width);
+      CSSParseResult widthResult =
+        ParseNonNegativeVariant(width, VARIANT_INTEGER, nullptr);
+      if (widthResult == CSSParseResult::Error) {
+        return false;
+      }
+      bool hasWidth = widthResult == CSSParseResult::Ok;
       if (!ParseSingleTokenVariant(symbol, VARIANT_COUNTER_SYMBOL, nullptr) ||
-          (!hasWidth && !ParseNonNegativeInteger(width))) {
+          (!hasWidth && ParseNonNegativeVariant(width, VARIANT_INTEGER, nullptr) !=
+             CSSParseResult::Ok)) {
         return false;
       }
       aValue.SetPairValue(width, symbol);
@@ -6021,9 +6799,15 @@ CSSParserImpl::ParseCounterDescriptorValue(nsCSSCounterDesc aDescID,
       int32_t lastWeight = -1;
       for (;;) {
         nsCSSValue weight, symbol;
-        bool hasWeight = ParseNonNegativeInteger(weight);
+        CSSParseResult weightResult =
+          ParseNonNegativeVariant(weight, VARIANT_INTEGER, nullptr);
+        if (weightResult == CSSParseResult::Error) {
+          return false;
+        }
+        bool hasWeight = weightResult == CSSParseResult::Ok;
         if (!ParseSingleTokenVariant(symbol, VARIANT_COUNTER_SYMBOL, nullptr) ||
-            (!hasWeight && !ParseNonNegativeInteger(weight))) {
+            (!hasWeight && ParseNonNegativeVariant(weight, VARIANT_INTEGER, nullptr) !=
+               CSSParseResult::Ok)) {
           return false;
         }
         if (lastWeight != -1 && weight.GetIntValue() >= lastWeight) {
@@ -7856,6 +8640,66 @@ CSSParserImpl::ParseColorMixPercentage(float& aWeight)
 }
 
 CSSParseResult
+CSSParserImpl::ParseLightDarkColor(nsCSSValue& aValue)
+{
+  nsCSSValue lightVal;
+  if (ParseColor(lightVal) != CSSParseResult::Ok) {
+    SkipUntil(')');
+    return CSSParseResult::Error;
+  }
+  if (!ExpectSymbol(',', true)) {
+    SkipUntil(')');
+    return CSSParseResult::Error;
+  }
+  nsCSSValue darkVal;
+  if (ParseColor(darkVal) != CSSParseResult::Ok) {
+    SkipUntil(')');
+    return CSSParseResult::Error;
+  }
+  if (!ExpectSymbol(')', true)) {
+    SkipUntil(')');
+    return CSSParseResult::Error;
+  }
+  RefPtr<nsCSSValue::Array> arr = nsCSSValue::Array::Create(2);
+  arr->Item(0) = lightVal;
+  arr->Item(1) = darkVal;
+  aValue.SetArrayValue(arr, eCSSUnit_LightDark);
+  return CSSParseResult::Ok;
+}
+
+CSSParseResult
+CSSParserImpl::ParseLightDarkImage(nsCSSValue& aValue, uint32_t aVariantMask)
+{
+  uint32_t imageMask =
+    (aVariantMask & (VARIANT_URL | VARIANT_GRADIENT |
+                     VARIANT_IMAGE_RECT | VARIANT_ELEMENT)) |
+    VARIANT_NONE;
+  nsCSSValue lightVal;
+  if (ParseVariant(lightVal, imageMask, nullptr) != CSSParseResult::Ok) {
+    SkipUntil(')');
+    return CSSParseResult::Error;
+  }
+  if (!ExpectSymbol(',', true)) {
+    SkipUntil(')');
+    return CSSParseResult::Error;
+  }
+  nsCSSValue darkVal;
+  if (ParseVariant(darkVal, imageMask, nullptr) != CSSParseResult::Ok) {
+    SkipUntil(')');
+    return CSSParseResult::Error;
+  }
+  if (!ExpectSymbol(')', true)) {
+    SkipUntil(')');
+    return CSSParseResult::Error;
+  }
+  RefPtr<nsCSSValue::Array> arr = nsCSSValue::Array::Create(2);
+  arr->Item(0) = lightVal;
+  arr->Item(1) = darkVal;
+  aValue.SetArrayValue(arr, eCSSUnit_LightDark);
+  return CSSParseResult::Ok;
+}
+
+CSSParseResult
 CSSParserImpl::ParseColor(nsCSSValue& aValue)
 {
   if (!GetToken(true)) {
@@ -7910,6 +8754,9 @@ CSSParserImpl::ParseColor(nsCSSValue& aValue)
       break;
     case eCSSToken_Function: {
       // check for color-mix function
+      if (mToken.mIdent.LowerCaseEqualsLiteral("light-dark")) {
+        return ParseLightDarkColor(aValue);
+      }
       if (mToken.mIdent.LowerCaseEqualsLiteral("color-mix")) {
         // parse color-mix function
         if (!GetToken(true)) {
@@ -8166,7 +9013,7 @@ CSSParserImpl::ParseColorComponent(uint8_t& aComponent, Maybe<char> aSeparator)
     value = mToken.mNumber;
   } else if (IsCalcFunctionToken(mToken)) {
     nsCSSValue aValue;
-    if (!ParseCalc(aValue, VARIANT_LPN | VARIANT_CALC)) {
+    if (!ParseCalc(aValue, VARIANT_NUMBER)) {
       return false;
     }
     ReduceNumberCalcOps ops;
@@ -8202,7 +9049,7 @@ CSSParserImpl::ParseColorComponent(float& aComponent, Maybe<char> aSeparator)
     value = mToken.mNumber;
   } else if (IsCalcFunctionToken(mToken)) {
     nsCSSValue aValue;
-    if (!ParseCalc(aValue, VARIANT_LPN | VARIANT_CALC)) {
+    if (!ParseCalc(aValue, VARIANT_PERCENT)) {
       return false;
     }
     ReducePercentageCalcOps ops;
@@ -8240,12 +9087,18 @@ CSSParserImpl::ParseHue(float& aAngle)
   }
   UngetToken();
 
-  // <angle>
+  // <angle>, or a calc() that may reduce to a plain <number>.  A hue accepts
+  // unitless numbers as degrees, so VARIANT_NUMBER has to be in the calc mask
+  // or calc(<number>) dies in ParseCalc and surfaces as CSSParseResult::Error.
   nsCSSValue angleValue;
-  // The '0' value is handled by <number> parsing, so use VARIANT_ANGLE flag
-  // instead of VARIANT_ANGLE_OR_ZERO.
-  if (ParseSingleTokenVariant(angleValue, VARIANT_ANGLE, nullptr)) {
-    aAngle = angleValue.GetAngleValueInDegrees();
+  CSSParseResult result =
+    ParseVariant(angleValue, VARIANT_ANGLE | VARIANT_NUMBER, nullptr);
+  if (result == CSSParseResult::Ok) {
+    if (angleValue.GetUnit() == eCSSUnit_Number) {
+      aAngle = angleValue.GetFloatValue();
+    } else {
+      aAngle = angleValue.GetAngleValueInDegrees();
+    }
     return true;
   }
 
@@ -8879,6 +9732,12 @@ const UnitInfo UnitData[] = {
   { STR_WITH_LEN("dvi"), eCSSUnit_DynamicViewportInline, VARIANT_LENGTH },
   { STR_WITH_LEN("pc"), eCSSUnit_Pica, VARIANT_LENGTH },
   { STR_WITH_LEN("q"), eCSSUnit_Quarter, VARIANT_LENGTH },
+  { STR_WITH_LEN("cqw"), eCSSUnit_CQW, VARIANT_LENGTH },
+  { STR_WITH_LEN("cqh"), eCSSUnit_CQH, VARIANT_LENGTH },
+  { STR_WITH_LEN("cqi"), eCSSUnit_CQI, VARIANT_LENGTH },
+  { STR_WITH_LEN("cqb"), eCSSUnit_CQB, VARIANT_LENGTH },
+  { STR_WITH_LEN("cqmin"), eCSSUnit_CQMin, VARIANT_LENGTH },
+  { STR_WITH_LEN("cqmax"), eCSSUnit_CQMax, VARIANT_LENGTH },
   { STR_WITH_LEN("deg"), eCSSUnit_Degree, VARIANT_ANGLE },
   { STR_WITH_LEN("grad"), eCSSUnit_Grad, VARIANT_ANGLE },
   { STR_WITH_LEN("rad"), eCSSUnit_Radian, VARIANT_ANGLE },
@@ -8915,6 +9774,13 @@ CSSParserImpl::TranslateDimension(nsCSSValue& aValue,
       return false;
     }
 
+    // Container units need a query container, so they are inert while the
+    // feature is off rather than quietly resolving against the viewport.
+    if (!sContainerQueriesEnabled &&
+        eCSSUnit_CQW <= units && units <= eCSSUnit_CQMax) {
+      return false;
+    }
+
     if (!mViewportUnitsEnabled &&
         (eCSSUnit_ViewportWidth == units ||
          eCSSUnit_ViewportHeight == units ||
@@ -8945,8 +9811,12 @@ CSSParserImpl::TranslateDimension(nsCSSValue& aValue,
       return false;
     }
 
+    // Container units are lengths but not absolute ones, so a property asking
+    // for an absolute dimension still has to accept them and let
+    // CalcLengthWith resolve them.
     if ((VARIANT_ABSOLUTE_DIMENSION & aVariantMask) != 0 &&
-        !nsCSSValue::IsPixelLengthUnit(units)) {
+        !nsCSSValue::IsPixelLengthUnit(units) &&
+        !(eCSSUnit_CQW <= units && units <= eCSSUnit_CQMax)) {
       return false;
     }
   } else {
@@ -9333,6 +10203,27 @@ CSSParserImpl::ParseVariant(nsCSSValue& aValue,
       return CSSParseResult::Error;
     }
     return CSSParseResult::Ok;
+  }
+  if (eCSSToken_Function == tk->mType &&
+      tk->mIdent.LowerCaseEqualsLiteral("light-dark")) {
+    bool allowColor = (aVariantMask & VARIANT_COLOR) != 0;
+    bool allowImage = (aVariantMask & (VARIANT_URL | VARIANT_GRADIENT |
+                                       VARIANT_IMAGE_RECT | VARIANT_ELEMENT)) != 0;
+    if (allowColor && allowImage) {
+      CSSParserInputState state;
+      SaveInputState(state);
+      if (ParseLightDarkColor(aValue) == CSSParseResult::Ok) {
+        return CSSParseResult::Ok;
+      }
+      RestoreSavedInputState(state);
+      return ParseLightDarkImage(aValue, aVariantMask);
+    }
+    if (allowColor) {
+      return ParseLightDarkColor(aValue);
+    }
+    if (allowImage) {
+      return ParseLightDarkImage(aValue, aVariantMask);
+    }
   }
   if ((aVariantMask & VARIANT_COLOR) != 0) {
     if (mHashlessColorQuirk || // NONSTANDARD: Nav interprets 'xxyyzz' values even without '#' prefix
@@ -9732,13 +10623,13 @@ CSSParserImpl::ParseImageRect(nsCSSValue& aImage)
     }
 
     static const int32_t VARIANT_SIDE = VARIANT_NUMBER | VARIANT_PERCENT;
-    if (!ParseSingleTokenNonNegativeVariant(top, VARIANT_SIDE, nullptr) ||
+    if (ParseNonNegativeVariant(top, VARIANT_SIDE, nullptr) != CSSParseResult::Ok ||
         !ExpectSymbol(',', true) ||
-        !ParseSingleTokenNonNegativeVariant(right, VARIANT_SIDE, nullptr) ||
+        ParseNonNegativeVariant(right, VARIANT_SIDE, nullptr) != CSSParseResult::Ok ||
         !ExpectSymbol(',', true) ||
-        !ParseSingleTokenNonNegativeVariant(bottom, VARIANT_SIDE, nullptr) ||
+        ParseNonNegativeVariant(bottom, VARIANT_SIDE, nullptr) != CSSParseResult::Ok ||
         !ExpectSymbol(',', true) ||
-        !ParseSingleTokenNonNegativeVariant(left, VARIANT_SIDE, nullptr) ||
+        ParseNonNegativeVariant(left, VARIANT_SIDE, nullptr) != CSSParseResult::Ok ||
         !ExpectSymbol(')', true))
       break;
 
@@ -9842,12 +10733,30 @@ CSSParserImpl::ParseFlex()
 
   // Record what we just parsed as either flex-basis or flex-grow:
   bool wasFirstComponentFlexBasis = (tmpVal.GetUnit() != eCSSUnit_Number);
+  if (wasFirstComponentFlexBasis && tmpVal.IsCalcUnit()) {
+    int32_t exponent;
+    if (GetCalcLengthTypedArithmeticExponent(tmpVal, exponent) &&
+        exponent == 0) {
+      // A calc() that reduces to a plain <number> is a flex factor, not a
+      // <flex-basis>; the basis mask preserved the calc unit.
+      ReduceNumberCalcOps ops;
+      float value = mozilla::css::ComputeCalc(tmpVal, ops);
+      // ParseNonNegativeVariant cannot sign-check a calc: the unit is
+      // eCSSUnit_Calc, so none of its arms match and it returns Ok.
+      if (value < 0.0f) {
+        return false;
+      }
+      tmpVal.SetFloatValue(value, eCSSUnit_Number);
+      wasFirstComponentFlexBasis = false;
+    }
+  }
   (wasFirstComponentFlexBasis ? flexBasis : flexGrow) = tmpVal;
 
   // (b) If we didn't get flex-grow yet, parse _next_ component as flex-grow.
   bool doneParsing = false;
   if (wasFirstComponentFlexBasis) {
-    if (ParseNonNegativeNumber(tmpVal)) {
+    if (ParseNonNegativeVariant(tmpVal, VARIANT_NUMBER, nullptr) ==
+        CSSParseResult::Ok) {
       flexGrow = tmpVal;
     } else {
       // Failed to parse anything after our flex-basis -- that's fine. We can
@@ -9859,8 +10768,23 @@ CSSParserImpl::ParseFlex()
   if (!doneParsing) {
     // (c) OK -- the last thing we parsed was flex-grow, so look for a
     //     flex-shrink in the next position.
-    if (ParseNonNegativeNumber(tmpVal)) {
+    CSSParserInputState stateBeforeShrink;
+    SaveInputState(stateBeforeShrink);
+    CSSParseResult shrinkResult =
+      ParseNonNegativeVariant(tmpVal, VARIANT_NUMBER, nullptr);
+    if (shrinkResult == CSSParseResult::Ok) {
+      // Same gap: a negative calc passed the wrapper. It is already folded to
+      // a number here, since VARIANT_NUMBER is not a preserving mask. Reject
+      // outright rather than rewinding, or the basis arm below would take the
+      // dimensionless calc as a <flex-basis> and accept it.
+      if (tmpVal.GetFloatValue() < 0.0f) {
+        return false;
+      }
       flexShrink = tmpVal;
+    } else if (shrinkResult == CSSParseResult::Error) {
+      // A calc() whose contents aren't a <number>; the failed parse consumed
+      // it.  Rewind so the <flex-basis> step below can try it instead.
+      RestoreSavedInputState(stateBeforeShrink);
     }
 
     // d) Finally: If we didn't get flex-basis at the beginning, try to parse
@@ -9885,10 +10809,10 @@ CSSParserImpl::ParseFlex()
       CSSParseResult result =
         ParseNonNegativeVariant(tmpVal, flexBasisVariantMask,
                                 nsCSSProps::kFlexBasisKTable);
-      if (result == CSSParseResult::Error) {
-        return false;
-      } else if (result == CSSParseResult::Ok) {
-        flexBasis = tmpVal;
+        if (result == CSSParseResult::Error) {
+          return false;
+        } else if (result == CSSParseResult::Ok) {
+          flexBasis = tmpVal;
       }
     }
   }
@@ -11310,11 +12234,17 @@ CSSParserImpl::ParseInitialLetter()
   if (!ParseSingleTokenVariant(value, VARIANT_INHERIT | VARIANT_NORMAL,
                                nullptr)) {
     nsCSSValue first, second;
-    if (!ParseOneOrLargerNumber(first)) {
+    if (ParseOneOrLargerVariant(first, VARIANT_NUMBER, nullptr) !=
+        CSSParseResult::Ok) {
       return false;
     }
 
-    if (!ParseOneOrLargerInteger(second)) {
+    CSSParseResult secondResult =
+      ParseOneOrLargerVariant(second, VARIANT_INTEGER, nullptr);
+    if (secondResult == CSSParseResult::Error) {
+      return false;
+    }
+    if (secondResult != CSSParseResult::Ok) {
       AppendValue(eCSSProperty_initial_letter, first);
       return true;
     } else {
@@ -12738,23 +13668,32 @@ CSSParserImpl::ParseBoxPairProperties(int32_t aSingleVariantMask,
                                       nsCSSPropertyID aEnd)
 {
   nsCSSValue first;
-  if (ParseSingleTokenVariant(first, aSingleVariantMask, nullptr)) {
+  auto result = ParseNonNegativeVariant(first, aPairVariantMask, nullptr);
+  if (result == CSSParseResult::Error) {
+    return false;
+  }
+  if (result == CSSParseResult::NotFound) {
+    // Not a pair-capable value. It may still be a lone single value, such as
+    // a CSS-wide keyword, which only aSingleVariantMask accepts. Those must
+    // stand alone, so don't look for a second value.
+    if (!ParseSingleTokenVariant(first, aSingleVariantMask, nullptr)) {
+      return false;
+    }
     AppendValue(aStart, first);
     AppendValue(aEnd, first);
     return true;
   }
-  if (ParseNonNegativeVariant(first, aPairVariantMask, nullptr) !=
-        CSSParseResult::Ok) {
-    return false;
-  }
+
+  // First value parsed; an absent second value means both sides get it.
   nsCSSValue second;
-  auto result = ParseNonNegativeVariant(second, aPairVariantMask, nullptr);
-  if (result == CSSParseResult::Error) {
+  auto secondResult =
+    ParseNonNegativeVariant(second, aPairVariantMask, nullptr);
+  if (secondResult == CSSParseResult::Error) {
     return false;
   }
   AppendValue(aStart, first);
   AppendValue(aEnd,
-              result == CSSParseResult::NotFound ? first : second);
+              secondResult == CSSParseResult::NotFound ? first : second);
   return true;
 }
 
@@ -13207,15 +14146,96 @@ CSSParserImpl::ParseProperty(nsCSSPropertyID aPropID)
 }
 
 bool
+CSSParserImpl::ParseColorScheme()
+{
+  nsCSSValue val;
+  if (ParseVariant(val, VARIANT_INHERIT, nullptr) == CSSParseResult::Ok) {
+    if (!ExpectEndProperty()) {
+      return false;
+    }
+    AppendValue(eCSSProperty_color_scheme, val);
+    return true;
+  }
+
+  uint8_t scheme = NS_STYLE_COLOR_SCHEME_NORMAL;
+  bool sawNormal = false;
+  bool sawOnly = false;
+  bool onlyAfter = false;
+  uint32_t itemCount = 0;
+
+  while (GetToken(true)) {
+    if (mToken.mType != eCSSToken_Ident) {
+      UngetToken();
+      break;
+    }
+    if (mToken.mIdent.LowerCaseEqualsLiteral("normal")) {
+      if (sawNormal || sawOnly || itemCount > 0) {
+        return false;
+      }
+      sawNormal = true;
+      break;
+    }
+    if (mToken.mIdent.LowerCaseEqualsLiteral("only")) {
+      if (sawOnly) {
+        return false;
+      }
+      sawOnly = true;
+      if (itemCount > 0) {
+        onlyAfter = true;
+      }
+      continue;
+    }
+    if (onlyAfter) {
+      return false;
+    }
+    if (mToken.mIdent.LowerCaseEqualsLiteral("inherit") ||
+        mToken.mIdent.LowerCaseEqualsLiteral("initial") ||
+        mToken.mIdent.LowerCaseEqualsLiteral("unset") ||
+        mToken.mIdent.LowerCaseEqualsLiteral("revert") ||
+        mToken.mIdent.LowerCaseEqualsLiteral("revert-layer") ||
+        mToken.mIdent.LowerCaseEqualsLiteral("default")) {
+      return false;
+    }
+    if (mToken.mIdent.LowerCaseEqualsLiteral("light")) {
+      scheme |= NS_STYLE_COLOR_SCHEME_LIGHT;
+    } else if (mToken.mIdent.LowerCaseEqualsLiteral("dark")) {
+      if (!(scheme & NS_STYLE_COLOR_SCHEME_LIGHT) &&
+          !(scheme & NS_STYLE_COLOR_SCHEME_DARK)) {
+        scheme |= NS_STYLE_COLOR_SCHEME_DARK_FIRST;
+      }
+      scheme |= NS_STYLE_COLOR_SCHEME_DARK;
+    }
+    ++itemCount;
+  }
+
+  if (!sawNormal && itemCount == 0) {
+    return false;
+  }
+  if (!ExpectEndProperty()) {
+    return false;
+  }
+  if (!sawNormal && sawOnly) {
+    scheme |= NS_STYLE_COLOR_SCHEME_ONLY;
+  }
+  val.SetIntValue(int32_t(scheme), eCSSUnit_Enumerated);
+  AppendValue(eCSSProperty_color_scheme, val);
+  return true;
+}
+
+bool
 CSSParserImpl::ParsePropertyByFunction(nsCSSPropertyID aPropID)
 {
   switch (aPropID) {  // handle shorthand or multiple properties
+  case eCSSProperty_color_scheme:
+    return ParseColorScheme();
   case eCSSProperty_place_content:
     return ParsePlaceContent();
   case eCSSProperty_place_items:
     return ParsePlaceItems();
   case eCSSProperty_place_self:
     return ParsePlaceSelf();
+  case eCSSProperty_container:
+    return ParseContainer();
   case eCSSProperty_background:
     return ParseImageLayers(nsStyleImageLayers::kBackgroundLayerTable);
   case eCSSProperty_background_repeat:
@@ -13552,6 +14572,10 @@ CSSParserImpl::ParseSingleValuePropertyByFunction(nsCSSValue& aValue,
       return ParseAspectRatio(aValue);
     case eCSSProperty_contain:
       return ParseContain(aValue);
+    case eCSSProperty_container_name:
+      return ParseContainerName(aValue);
+    case eCSSProperty_container_type:
+      return ParseContainerType(aValue);
     case eCSSProperty_font_family:
       return ParseFamily(aValue);
     case eCSSProperty_font_synthesis:
@@ -13895,7 +14919,7 @@ CSSParserImpl::IsCalcFunctionToken(const nsCSSToken& aToken) const
   return aToken.mType == eCSSToken_Function &&
          (aToken.mIdent.LowerCaseEqualsLiteral("calc") ||
           aToken.mIdent.LowerCaseEqualsLiteral("-moz-calc") ||
-          IsCalcNumberFunctionName(aToken.mIdent));
+          IsCalcMathFunctionName(aToken.mIdent));
 }
 
 // Parse one item of the background shorthand property.
@@ -15220,6 +16244,62 @@ CSSParserImpl::ParseBorderColors(nsCSSPropertyID aProperty)
 }
 
 // Parse the top level of a calc() expression.
+struct AbsolutePxCalcOps : public mozilla::css::CSSValueInputCalcOps,
+                           public mozilla::css::BasicFloatCalcOps
+{
+  float ComputeNumber(const nsCSSValue& aValue)
+  {
+    return mozilla::css::ComputeCalc(aValue, *this);
+  }
+
+  float ComputeLeafValue(const nsCSSValue& aValue)
+  {
+    if (aValue.GetUnit() == eCSSUnit_Number) {
+      return aValue.GetFloatValue();
+    }
+    MOZ_ASSERT(aValue.IsPixelLengthUnit() || aValue.IsFixedLengthUnit(),
+               "expected absolute length");
+    return nsPresContext::AppUnitsToFloatCSSPixels(aValue.GetPixelLength());
+  }
+};
+
+static bool
+IsAbsoluteLengthCalcTree(const nsCSSValue& aValue, bool& aSawLength)
+{
+  nsCSSUnit unit = aValue.GetUnit();
+  if (unit == eCSSUnit_Number) {
+    return true;
+  }
+  if (aValue.IsPixelLengthUnit() || aValue.IsFixedLengthUnit()) {
+    aSawLength = true;
+    return true;
+  }
+  if (aValue.IsCalcUnit()) {
+    nsCSSValue::Array* arr = aValue.GetArrayValue();
+    for (uint32_t i = 0; i < arr->Count(); ++i) {
+      if (!IsAbsoluteLengthCalcTree(arr->Item(i), aSawLength)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+static void
+TrySimplifyAbsoluteLengthCalc(nsCSSValue& aValue)
+{
+  bool sawLength = false;
+  if (!IsAbsoluteLengthCalcTree(aValue, sawLength) || !sawLength) {
+    return;
+  }
+  AbsolutePxCalcOps ops;
+  float px = mozilla::css::ComputeCalc(aValue, ops);
+  if (std::isfinite(px)) {
+    aValue.SetFloatValue(px, eCSSUnit_Pixel);
+  }
+}
+
 bool
 CSSParserImpl::ParseCalc(nsCSSValue& aValue, uint32_t aVariantMask,
                          uint32_t* aResultVariantMask,
@@ -15233,6 +16313,11 @@ CSSParserImpl::ParseCalc(nsCSSValue& aValue, uint32_t aVariantMask,
 
   bool oldUnitlessLengthQuirk = mUnitlessLengthQuirk;
   bool oldCalcHasSpecialNumericValues = mCalcHasSpecialNumericValues;
+  AutoRestore<bool> restoreTypedArithmetic(mCalcAllowsTypedArithmetic);
+  if ((aVariantMask & VARIANT_LENGTH) &&
+      !(aVariantMask & (VARIANT_ANGLE | VARIANT_TIME | VARIANT_FREQUENCY))) {
+    mCalcAllowsTypedArithmetic = true;
+  }
   mUnitlessLengthQuirk = false;
   mCalcHasSpecialNumericValues = false;
 
@@ -15244,9 +16329,9 @@ CSSParserImpl::ParseCalc(nsCSSValue& aValue, uint32_t aVariantMask,
 
     const bool isMinMaxClamp =
       mToken.mType == eCSSToken_Function &&
-      IsCalcNumberFunctionName(mToken.mIdent);
+      IsCalcMathFunctionName(mToken.mIdent);
     if (isMinMaxClamp) {
-      if (!ParseCalcMinMaxClampFunction(arr->Item(0), resultVariantMask)) {
+      if (!ParseCalcMathFunction(arr->Item(0), resultVariantMask)) {
         break;
       }
     } else if (!ParseCalcAdditiveExpression(arr->Item(0), resultVariantMask)) {
@@ -15274,6 +16359,11 @@ CSSParserImpl::ParseCalc(nsCSSValue& aValue, uint32_t aVariantMask,
 
     if (!isMinMaxClamp && !ExpectSymbol(')', true)) {
       break;
+    }
+
+    if ((resultVariantMask & VARIANT_LENGTH) &&
+        !(resultVariantMask & (VARIANT_ANGLE | VARIANT_TIME | VARIANT_FREQUENCY))) {
+      TrySimplifyAbsoluteLengthCalc(arr->Item(0));
     }
 
     aValue.SetArrayValue(arr, eCSSUnit_Calc);
@@ -15415,10 +16505,15 @@ CSSParserImpl::ParseCalcMultiplicativeExpression(nsCSSValue& aValue,
     }
     nsCSSUnit unit;
     if (mToken.IsSymbol('*')) {
-      unit = allowTypedArithmetic
-               ? eCSSUnit_Calc_Times_R
-               : (gotValue ? eCSSUnit_Calc_Times_R
-                           : eCSSUnit_Calc_Times_L);
+      if (allowTypedArithmetic) {
+        int32_t lhsExponent;
+        unit = (GetCalcLengthTypedArithmeticExponent(aValue, lhsExponent) &&
+                lhsExponent == 0)
+                 ? eCSSUnit_Calc_Times_L
+                 : eCSSUnit_Calc_Times_R;
+      } else {
+        unit = gotValue ? eCSSUnit_Calc_Times_R : eCSSUnit_Calc_Times_L;
+      }
       afterDivision = false;
     } else if (mToken.IsSymbol('/')) {
       unit = eCSSUnit_Calc_Divided;
@@ -15485,8 +16580,8 @@ CSSParserImpl::ParseCalcTerm(nsCSSValue& aValue, uint32_t& aVariantMask)
   if (!GetToken(true))
     return false;
   if (mToken.mType == eCSSToken_Function &&
-      IsCalcNumberFunctionName(mToken.mIdent)) {
-    if (!ParseCalcMinMaxClampFunction(aValue, aVariantMask)) {
+      IsCalcMathFunctionName(mToken.mIdent)) {
+    if (!ParseCalcMathFunction(aValue, aVariantMask)) {
       SkipUntil(')');
       return false;
     }
@@ -15527,33 +16622,440 @@ CSSParserImpl::ParseCalcTerm(nsCSSValue& aValue, uint32_t& aVariantMask)
   }
   // If we did the value parsing, we need to adjust aVariantMask to
   // reflect which option we took (see above).
-  if (aVariantMask & VARIANT_NUMBER) {
-    if (aValue.GetUnit() == eCSSUnit_Number) {
-      aVariantMask = VARIANT_NUMBER;
-    } else {
-      aVariantMask &= ~int32_t(VARIANT_NUMBER);
-    }
+  nsCSSUnit unit = aValue.GetUnit();
+  if (unit == eCSSUnit_Number) {
+    aVariantMask = VARIANT_NUMBER;
+  } else if (aValue.IsAngularUnit()) {
+    aVariantMask = VARIANT_ANGLE;
+  } else if (aValue.IsTimeUnit()) {
+    aVariantMask = VARIANT_TIME;
+  } else if (aValue.IsFrequencyUnit()) {
+    aVariantMask = VARIANT_FREQUENCY;
+  } else if (unit == eCSSUnit_Percent && !(aVariantMask & VARIANT_LENGTH)) {
+    aVariantMask = VARIANT_PERCENT;
+  } else if (aVariantMask & VARIANT_NUMBER) {
+    aVariantMask &= ~int32_t(VARIANT_NUMBER);
   }
   return true;
 }
 
+inline bool
+CSSParserImpl::ParseCalcAngleOrNumberRadians(double& aOutRad)
+{
+  nsCSSValue expr;
+  uint32_t mask = VARIANT_NUMBER | VARIANT_ANGLE;
+  if (!ParseCalcAdditiveExpression(expr, mask)) {
+    return false;
+  }
+  if (mask == VARIANT_NUMBER) {
+    ReduceNumberCalcOps ops;
+    aOutRad = double(mozilla::css::ComputeCalc(expr, ops));
+    return true;
+  }
+  if (mask == VARIANT_ANGLE) {
+    ReduceDimensionCalcOps ops(ReduceDimensionCalcOps::DimensionType::Angle);
+    aOutRad = double(mozilla::css::ComputeCalc(expr, ops)) * (M_PI / 180.0);
+    return true;
+  }
+  return false;
+}
+
+inline bool
+CSSParserImpl::TryParseCalcNone()
+{
+  if (!GetToken(true)) {
+    return false;
+  }
+  if (mToken.mType == eCSSToken_Ident &&
+      mToken.mIdent.LowerCaseEqualsLiteral("none")) {
+    return true;
+  }
+  UngetToken();
+  return false;
+}
+
 bool
-CSSParserImpl::ParseCalcMinMaxClampFunction(nsCSSValue& aValue,
+CSSParserImpl::ParseCalcMathFunction(nsCSSValue& aValue,
                                             uint32_t& aVariantMask)
 {
   MOZ_ASSERT(mToken.mType == eCSSToken_Function, "expected function token");
-  MOZ_ASSERT(IsCalcNumberFunctionName(mToken.mIdent),
+  MOZ_ASSERT(IsCalcMathFunctionName(mToken.mIdent),
              "unexpected calc() math function");
 
+  nsAutoString funcName(mToken.mIdent);
+  constexpr double kRadToDeg = 180.0 / M_PI;
+
+  // Trig functions returning <number>: sin(), cos(), tan()
+  if (funcName.LowerCaseEqualsLiteral("sin") ||
+      funcName.LowerCaseEqualsLiteral("cos") ||
+      funcName.LowerCaseEqualsLiteral("tan")) {
+    if (!(aVariantMask & VARIANT_NUMBER)) {
+      return false;
+    }
+    double rad;
+    if (!ParseCalcAngleOrNumberRadians(rad) || !ExpectSymbol(')', true)) {
+      return false;
+    }
+    double res;
+    if (std::isnan(rad) || std::isinf(rad)) {
+      res = std::numeric_limits<double>::quiet_NaN();
+    } else if (funcName.LowerCaseEqualsLiteral("sin")) {
+      res = std::sin(rad);
+    } else if (funcName.LowerCaseEqualsLiteral("cos")) {
+      res = std::cos(rad);
+    } else {
+      res = std::tan(rad);
+    }
+    aValue.SetFloatValue(float(res), eCSSUnit_Number);
+    aVariantMask = VARIANT_NUMBER;
+    return true;
+  }
+
+  // Inverse trig functions returning <angle>: asin(), acos(), atan()
+  if (funcName.LowerCaseEqualsLiteral("asin") ||
+      funcName.LowerCaseEqualsLiteral("acos") ||
+      funcName.LowerCaseEqualsLiteral("atan")) {
+    if (!(aVariantMask & VARIANT_ANGLE)) {
+      return false;
+    }
+    float arg;
+    if (!ParseCalcNumberExpressionValue(arg) || !ExpectSymbol(')', true)) {
+      return false;
+    }
+    double deg;
+    if (std::isnan(arg)) {
+      deg = std::numeric_limits<double>::quiet_NaN();
+    } else if (funcName.LowerCaseEqualsLiteral("asin")) {
+      deg = (arg < -1.0f || arg > 1.0f)
+              ? std::numeric_limits<double>::quiet_NaN()
+              : std::asin(double(arg)) * kRadToDeg;
+    } else if (funcName.LowerCaseEqualsLiteral("acos")) {
+      deg = (arg < -1.0f || arg > 1.0f)
+              ? std::numeric_limits<double>::quiet_NaN()
+              : std::acos(double(arg)) * kRadToDeg;
+    } else {
+      deg = std::atan(double(arg)) * kRadToDeg;
+    }
+    aValue.SetFloatValue(float(deg), eCSSUnit_Degree);
+    aVariantMask = VARIANT_ANGLE;
+    return true;
+  }
+
+  // atan2(Y, X) returning <angle>
+  if (funcName.LowerCaseEqualsLiteral("atan2")) {
+    if (!(aVariantMask & VARIANT_ANGLE)) {
+      return false;
+    }
+    nsCSSValue exprY, exprX;
+    uint32_t allowedMask = VARIANT_NUMBER | VARIANT_PERCENT | VARIANT_LENGTH |
+                           VARIANT_ANGLE | VARIANT_TIME | VARIANT_FREQUENCY;
+    uint32_t maskY = allowedMask;
+    uint32_t maskX = allowedMask;
+    if (!ParseCalcAdditiveExpression(exprY, maskY) ||
+        !ExpectSymbol(',', true) ||
+        !ParseCalcAdditiveExpression(exprX, maskX) ||
+        !ExpectSymbol(')', true) ||
+        maskY != maskX) {
+      return false;
+    }
+    if (maskY == VARIANT_LENGTH || maskY == (VARIANT_LENGTH | VARIANT_PERCENT)) {
+      RefPtr<nsCSSValue::Array> array = nsCSSValue::Array::Create(2);
+      array->Item(0) = exprY;
+      array->Item(1) = exprX;
+      aValue.SetArrayValue(array, eCSSUnit_Calc_Atan2);
+      aVariantMask = VARIANT_ANGLE;
+      return true;
+    }
+    double y = 0.0;
+    double x = 0.0;
+    if (maskY == VARIANT_NUMBER) {
+      ReduceNumberCalcOps ops;
+      y = double(mozilla::css::ComputeCalc(exprY, ops));
+      x = double(mozilla::css::ComputeCalc(exprX, ops));
+    } else if (maskY == VARIANT_PERCENT) {
+      ReducePercentageCalcOps ops;
+      y = double(mozilla::css::ComputeCalc(exprY, ops));
+      x = double(mozilla::css::ComputeCalc(exprX, ops));
+    } else if (maskY == VARIANT_ANGLE) {
+      ReduceDimensionCalcOps ops(ReduceDimensionCalcOps::DimensionType::Angle);
+      y = double(mozilla::css::ComputeCalc(exprY, ops));
+      x = double(mozilla::css::ComputeCalc(exprX, ops));
+    } else if (maskY == VARIANT_TIME) {
+      ReduceDimensionCalcOps ops(ReduceDimensionCalcOps::DimensionType::Time);
+      y = double(mozilla::css::ComputeCalc(exprY, ops));
+      x = double(mozilla::css::ComputeCalc(exprX, ops));
+    } else if (maskY == VARIANT_FREQUENCY) {
+      ReduceDimensionCalcOps ops(ReduceDimensionCalcOps::DimensionType::Frequency);
+      y = double(mozilla::css::ComputeCalc(exprY, ops));
+      x = double(mozilla::css::ComputeCalc(exprX, ops));
+    } else {
+      return false;
+    }
+    double deg = (std::isnan(y) || std::isnan(x))
+                   ? std::numeric_limits<double>::quiet_NaN()
+                   : std::atan2(y, x) * kRadToDeg;
+    aValue.SetFloatValue(float(deg), eCSSUnit_Degree);
+    aVariantMask = VARIANT_ANGLE;
+    return true;
+  }
+
+  // Exponential functions returning <number>: pow(), sqrt(), log(), exp()
+  if (funcName.LowerCaseEqualsLiteral("pow")) {
+    if (!(aVariantMask & VARIANT_NUMBER)) {
+      return false;
+    }
+    float a, b;
+    if (!ParseCalcNumberExpressionValue(a) ||
+        !ExpectSymbol(',', true) ||
+        !ParseCalcNumberExpressionValue(b) ||
+        !ExpectSymbol(')', true)) {
+      return false;
+    }
+    double res = (std::isnan(a) || std::isnan(b))
+                   ? std::numeric_limits<double>::quiet_NaN()
+                   : std::pow(double(a), double(b));
+    aValue.SetFloatValue(float(res), eCSSUnit_Number);
+    aVariantMask = VARIANT_NUMBER;
+    return true;
+  }
+
+  if (funcName.LowerCaseEqualsLiteral("sqrt")) {
+    if (!(aVariantMask & VARIANT_NUMBER)) {
+      return false;
+    }
+    float a;
+    if (!ParseCalcNumberExpressionValue(a) || !ExpectSymbol(')', true)) {
+      return false;
+    }
+    double res = (std::isnan(a) || a < 0.0f)
+                   ? std::numeric_limits<double>::quiet_NaN()
+                   : std::sqrt(double(a));
+    aValue.SetFloatValue(float(res), eCSSUnit_Number);
+    aVariantMask = VARIANT_NUMBER;
+    return true;
+  }
+
+  if (funcName.LowerCaseEqualsLiteral("exp")) {
+    if (!(aVariantMask & VARIANT_NUMBER)) {
+      return false;
+    }
+    float a;
+    if (!ParseCalcNumberExpressionValue(a) || !ExpectSymbol(')', true)) {
+      return false;
+    }
+    double res = std::isnan(a)
+                   ? std::numeric_limits<double>::quiet_NaN()
+                   : std::exp(double(a));
+    aValue.SetFloatValue(float(res), eCSSUnit_Number);
+    aVariantMask = VARIANT_NUMBER;
+    return true;
+  }
+
+  if (funcName.LowerCaseEqualsLiteral("log")) {
+    if (!(aVariantMask & VARIANT_NUMBER)) {
+      return false;
+    }
+    float a;
+    if (!ParseCalcNumberExpressionValue(a)) {
+      return false;
+    }
+    double res;
+    if (ExpectSymbol(',', true)) {
+      float b;
+      if (!ParseCalcNumberExpressionValue(b) || !ExpectSymbol(')', true)) {
+        return false;
+      }
+      if (std::isnan(a) || std::isnan(b) || a < 0.0f || b <= 0.0f || b == 1.0f) {
+        res = std::numeric_limits<double>::quiet_NaN();
+      } else {
+        res = std::log(double(a)) / std::log(double(b));
+      }
+    } else {
+      if (!ExpectSymbol(')', true)) {
+        return false;
+      }
+      res = (std::isnan(a) || a < 0.0f)
+              ? std::numeric_limits<double>::quiet_NaN()
+              : std::log(double(a));
+    }
+    aValue.SetFloatValue(float(res), eCSSUnit_Number);
+    aVariantMask = VARIANT_NUMBER;
+    return true;
+  }
+
+  // abs(A) and sign(A)
+  if (funcName.LowerCaseEqualsLiteral("abs") ||
+      funcName.LowerCaseEqualsLiteral("sign")) {
+    const bool isSign = funcName.LowerCaseEqualsLiteral("sign");
+    if (isSign && !(aVariantMask & VARIANT_NUMBER)) {
+      return false;
+    }
+    nsCSSValue arg;
+    uint32_t argMask = isSign ? (VARIANT_LPN | VARIANT_ANGLE | VARIANT_TIME)
+                              : aVariantMask;
+    if (!ParseCalcAdditiveExpression(arg, argMask) || !ExpectSymbol(')', true)) {
+      return false;
+    }
+    RefPtr<nsCSSValue::Array> array = nsCSSValue::Array::Create(1);
+    array->Item(0) = arg;
+    aValue.SetArrayValue(array, isSign ? eCSSUnit_Calc_Sign : eCSSUnit_Calc_Abs);
+    aVariantMask = isSign ? VARIANT_NUMBER : argMask;
+    return true;
+  }
+
+  // round(<rounding-strategy>?, A, B?)
+  if (funcName.LowerCaseEqualsLiteral("round")) {
+    nsCSSUnit roundUnit = eCSSUnit_Calc_Round_Nearest;
+    if (GetToken(true)) {
+      if (mToken.mType == eCSSToken_Ident &&
+          (mToken.mIdent.LowerCaseEqualsLiteral("nearest") ||
+           mToken.mIdent.LowerCaseEqualsLiteral("up") ||
+           mToken.mIdent.LowerCaseEqualsLiteral("down") ||
+           mToken.mIdent.LowerCaseEqualsLiteral("to-zero"))) {
+        if (mToken.mIdent.LowerCaseEqualsLiteral("up")) {
+          roundUnit = eCSSUnit_Calc_Round_Up;
+        } else if (mToken.mIdent.LowerCaseEqualsLiteral("down")) {
+          roundUnit = eCSSUnit_Calc_Round_Down;
+        } else if (mToken.mIdent.LowerCaseEqualsLiteral("to-zero")) {
+          roundUnit = eCSSUnit_Calc_Round_ToZero;
+        }
+        if (!ExpectSymbol(',', true)) {
+          return false;
+        }
+      } else {
+        UngetToken();
+      }
+    }
+
+    nsCSSValue argA;
+    uint32_t maskA = aVariantMask;
+    if (!ParseCalcAdditiveExpression(argA, maskA)) {
+      return false;
+    }
+
+    nsCSSValue argB;
+    uint32_t mergedMask = maskA;
+    if (ExpectSymbol(',', true)) {
+      uint32_t maskB = aVariantMask;
+      if (!ParseCalcAdditiveExpression(argB, maskB) ||
+          !MergeCalcFunctionVariantMask(mergedMask, maskB)) {
+        return false;
+      }
+    } else if (maskA == VARIANT_NUMBER) {
+      argB.SetFloatValue(1.0f, eCSSUnit_Number);
+    } else {
+      return false;
+    }
+
+    if (!ExpectSymbol(')', true)) {
+      return false;
+    }
+
+    RefPtr<nsCSSValue::Array> array = nsCSSValue::Array::Create(2);
+    array->Item(0) = argA;
+    array->Item(1) = argB;
+    aValue.SetArrayValue(array, roundUnit);
+    aVariantMask = mergedMask;
+    return true;
+  }
+
+  // mod(A, B) and rem(A, B)
+  if (funcName.LowerCaseEqualsLiteral("mod") ||
+      funcName.LowerCaseEqualsLiteral("rem")) {
+    nsCSSUnit modUnit = funcName.LowerCaseEqualsLiteral("mod")
+                          ? eCSSUnit_Calc_Mod
+                          : eCSSUnit_Calc_Rem;
+    nsCSSValue argA, argB;
+    uint32_t maskA = aVariantMask;
+    uint32_t maskB = aVariantMask;
+    if (!ParseCalcAdditiveExpression(argA, maskA) ||
+        !ExpectSymbol(',', true) ||
+        !ParseCalcAdditiveExpression(argB, maskB) ||
+        !ExpectSymbol(')', true)) {
+      return false;
+    }
+    uint32_t mergedMask = maskA;
+    if (!MergeCalcFunctionVariantMask(mergedMask, maskB)) {
+      return false;
+    }
+    RefPtr<nsCSSValue::Array> array = nsCSSValue::Array::Create(2);
+    array->Item(0) = argA;
+    array->Item(1) = argB;
+    aValue.SetArrayValue(array, modUnit);
+    aVariantMask = mergedMask;
+    return true;
+  }
+
+  // clamp(MIN | none, VAL, MAX | none)
+  if (funcName.LowerCaseEqualsLiteral("clamp")) {
+    bool minIsNone = TryParseCalcNone();
+    nsCSSValue minArg;
+    uint32_t mergedMask = 0;
+    if (!minIsNone) {
+      uint32_t minMask = aVariantMask;
+      if (!ParseCalcAdditiveExpression(minArg, minMask) ||
+          !MergeCalcFunctionVariantMask(mergedMask, minMask)) {
+        return false;
+      }
+    }
+    if (!ExpectSymbol(',', true)) {
+      return false;
+    }
+
+    nsCSSValue valArg;
+    uint32_t valMask = aVariantMask;
+    if (!ParseCalcAdditiveExpression(valArg, valMask) ||
+        !MergeCalcFunctionVariantMask(mergedMask, valMask) ||
+        !ExpectSymbol(',', true)) {
+      return false;
+    }
+
+    bool maxIsNone = TryParseCalcNone();
+    nsCSSValue maxArg;
+    if (!maxIsNone) {
+      uint32_t maxMask = aVariantMask;
+      if (!ParseCalcAdditiveExpression(maxArg, maxMask) ||
+          !MergeCalcFunctionVariantMask(mergedMask, maxMask)) {
+        return false;
+      }
+    }
+    if (!ExpectSymbol(')', true)) {
+      return false;
+    }
+
+    if (minIsNone && maxIsNone) {
+      aValue = valArg;
+    } else if (minIsNone) {
+      RefPtr<nsCSSValue::Array> array = nsCSSValue::Array::Create(2);
+      array->Item(0) = valArg;
+      array->Item(1) = maxArg;
+      aValue.SetArrayValue(array, eCSSUnit_Calc_Min);
+    } else if (maxIsNone) {
+      RefPtr<nsCSSValue::Array> array = nsCSSValue::Array::Create(2);
+      array->Item(0) = minArg;
+      array->Item(1) = valArg;
+      aValue.SetArrayValue(array, eCSSUnit_Calc_Max);
+    } else {
+      RefPtr<nsCSSValue::Array> array = nsCSSValue::Array::Create(3);
+      array->Item(0) = minArg;
+      array->Item(1) = valArg;
+      array->Item(2) = maxArg;
+      aValue.SetArrayValue(array, eCSSUnit_Calc_Clamp);
+    }
+    aVariantMask = mergedMask;
+    return true;
+  }
+
+  // min(), max(), hypot()
   nsCSSUnit unit;
-  if (mToken.mIdent.LowerCaseEqualsLiteral("min")) {
+  if (funcName.LowerCaseEqualsLiteral("min")) {
     unit = eCSSUnit_Calc_Min;
-  } else if (mToken.mIdent.LowerCaseEqualsLiteral("max")) {
+  } else if (funcName.LowerCaseEqualsLiteral("max")) {
     unit = eCSSUnit_Calc_Max;
   } else {
-    MOZ_ASSERT(mToken.mIdent.LowerCaseEqualsLiteral("clamp"),
+    MOZ_ASSERT(funcName.LowerCaseEqualsLiteral("hypot"),
                "unexpected calc() math function");
-    unit = eCSSUnit_Calc_Clamp;
+    unit = eCSSUnit_Calc_Hypot;
   }
 
   AutoTArray<nsCSSValue, 4> arguments;
@@ -15574,13 +17076,11 @@ CSSParserImpl::ParseCalcMinMaxClampFunction(nsCSSValue& aValue,
   }
 
   const uint32_t argumentCount = arguments.Length();
-  if ((unit == eCSSUnit_Calc_Clamp && argumentCount != 3) ||
-      (unit != eCSSUnit_Calc_Clamp && argumentCount == 0) ||
-      !ExpectSymbol(')', true)) {
+  if (argumentCount == 0 || !ExpectSymbol(')', true)) {
     return false;
   }
 
-  if (unit != eCSSUnit_Calc_Clamp && argumentCount == 1) {
+  if (unit != eCSSUnit_Calc_Hypot && argumentCount == 1) {
     aValue = arguments[0];
   } else {
     RefPtr<nsCSSValue::Array> array = nsCSSValue::Array::Create(argumentCount);
@@ -15614,7 +17114,7 @@ CSSParserImpl::ParseCalcNumberFunction(nsCSSValue& aValue,
                                        uint32_t& aVariantMask)
 {
   MOZ_ASSERT(mToken.mType == eCSSToken_Function, "expected function token");
-  MOZ_ASSERT(IsCalcNumberFunctionName(mToken.mIdent),
+  MOZ_ASSERT(IsCalcMathFunctionName(mToken.mIdent),
              "unexpected calc() number function");
 
   float result;
@@ -16348,6 +17848,77 @@ CSSParserImpl::ParseContain(nsCSSValue& aValue)
     // However, for serialization purposes, we keep the strict bit around.
     aValue.SetIntValue(NS_STYLE_CONTAIN_STRICT |
         NS_STYLE_CONTAIN_ALL_BITS, eCSSUnit_Enumerated);
+  }
+  return true;
+}
+
+bool
+CSSParserImpl::ParseContainer()
+{
+  nsCSSValue name;
+  if (!ParseContainerName(name)) {
+    return false;
+  }
+
+  nsCSSValue type;
+  nsCSSUnit unit = name.GetUnit();
+  if (unit == eCSSUnit_Inherit || unit == eCSSUnit_Initial ||
+      unit == eCSSUnit_Unset || unit == eCSSUnit_Revert) {
+    // Wide keywords apply to both longhands.
+    type = name;
+  } else if (ExpectSymbol('/', true)) {
+    if (!ParseContainerType(type)) {
+      return false;
+    }
+  } else {
+    // An omitted longhand resets to its initial value.
+    type.SetIntValue(NS_STYLE_CONTAINER_TYPE_NORMAL, eCSSUnit_Enumerated);
+  }
+
+  AppendValue(eCSSProperty_container_name, name);
+  AppendValue(eCSSProperty_container_type, type);
+  return true;
+}
+
+bool
+CSSParserImpl::ParseContainerType(nsCSSValue& aValue)
+{
+  return ParseSingleTokenVariant(aValue, VARIANT_HK | VARIANT_INHERIT,
+                                 nsCSSProps::kContainerTypeKTable);
+}
+
+bool
+CSSParserImpl::ParseContainerName(nsCSSValue& aValue)
+{
+  if (ParseSingleTokenVariant(aValue, VARIANT_INHERIT | VARIANT_NONE,
+                              nullptr)) {
+    return true;
+  }
+
+  nsCSSValueList* tail = nullptr;
+
+  for (;;) {
+    nsCSSValue ident;
+    if (!ParseSingleTokenVariant(ident, VARIANT_IDENTIFIER, nullptr)) {
+      break;
+    }
+    nsAutoString str;
+    ident.GetStringValue(str);
+    // <custom-ident> excludes the keywords that can start a
+    // <container-condition>, so that a name is always distinguishable from
+    // the condition that may follow it. Keywords are ASCII case-insensitive,
+    // and escaped forms are unescaped by GetStringValue above.
+    if (IsConditionStartKeyword(str) || !ParseCustomIdent(ident, str)) {
+      return false;
+    }
+    nsCSSValueList* node =
+      tail ? (tail->mNext = new nsCSSValueList) : aValue.SetListValue();
+    node->mValue = ident;
+    tail = node;
+  }
+
+  if (!tail) {
+    return false;
   }
   return true;
 }
@@ -18725,8 +20296,8 @@ CSSParserImpl::ParseTransitionStepTimingFunctionValues(nsCSSValue& aValue)
 
   RefPtr<nsCSSValue::Array> val = nsCSSValue::Array::Create(2);
 
-  if (!ParseSingleTokenOneOrLargerVariant(val->Item(0), VARIANT_INTEGER,
-                                          nullptr)) {
+  if (ParseOneOrLargerVariant(val->Item(0), VARIANT_INTEGER, nullptr) !=
+      CSSParseResult::Ok) {
     return false;
   }
 
@@ -19776,6 +21347,16 @@ CSSParserImpl::IsValueValidForProperty(const nsCSSPropertyID aPropID,
 
 } // namespace
 
+// Wrapper for CreateStyleCondition's nested parser.  A fresh CSSParserImpl is
+// needed because ReleaseScanner nulls mScanner on the instance it runs on.
+bool
+nsCSSParser::ParseStyleQueryDeclaration(const nsAString& aText,
+                                        ContainerStyleQuery& aQuery)
+{
+  return static_cast<CSSParserImpl*>(mImpl)->ParseStyleQueryDeclaration(aText,
+                                                                       aQuery);
+}
+
 // Recycling of parser implementation objects
 
 static CSSParserImpl* gFreeList = nullptr;
@@ -19797,6 +21378,8 @@ nsCSSParser::Startup()
                                "layout.css.legacy-negation-pseudo.enabled");
   Preferences::AddBoolVarCache(&sCascadeLayersEnabled,
                                "layout.css.cascade-layers.enabled");
+  Preferences::AddBoolVarCache(&sContainerQueriesEnabled,
+                               "layout.css.container-queries.enabled");
   Preferences::AddBoolVarCache(&sNestingEnabled,
                                "layout.css.nesting.enabled");
 }
@@ -19957,6 +21540,14 @@ nsCSSParser::ParseMediaList(const nsSubstring& aBuffer,
 {
   static_cast<CSSParserImpl*>(mImpl)->
     ParseMediaList(aBuffer, aURI, aLineNumber, aMediaList, aHTMLMode);
+}
+
+bool
+nsCSSParser::ParseContainerConditions(
+    const nsAString& aBuffer, nsTArray<nsContainerConditionPair>* aConditions)
+{
+  return static_cast<CSSParserImpl*>(mImpl)->
+    ParseContainerConditions(aBuffer, aConditions);
 }
 
 bool

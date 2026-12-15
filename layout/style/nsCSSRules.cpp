@@ -36,6 +36,8 @@
 #include "mozilla/dom/CSSNamespaceRuleBinding.h"
 #include "mozilla/dom/CSSImportRuleBinding.h"
 #include "mozilla/dom/CSSMediaRuleBinding.h"
+#include "mozilla/dom/CSSContainerRuleBinding.h"
+#include "mozilla/dom/CSSContainerConditionBinding.h"
 #include "mozilla/dom/CSSLayerBlockRuleBinding.h"
 #include "mozilla/dom/CSSLayerStatementRuleBinding.h"
 #include "mozilla/dom/CSSSupportsRuleBinding.h"
@@ -250,11 +252,15 @@ GroupRuleRuleList::IndexedGetter(uint32_t aIndex, bool& aFound)
 
 ImportRule::ImportRule(nsMediaList* aMedia, const nsString& aURLSpec,
                        const nsString& aLayerName,
+                       const nsTArray<nsString>& aLayerPath,
+                       const bool aIsAnonymousLayer,
                        uint32_t aLineNumber, uint32_t aColumnNumber)
   : Rule(aLineNumber, aColumnNumber)
   , mURLSpec(aURLSpec)
   , mMedia(aMedia)
   , mLayerName(aLayerName)
+  , mLayerPath(aLayerPath)
+  , mIsAnonymousLayer(aIsAnonymousLayer)
 {
   MOZ_ASSERT(aMedia);
   // XXXbz This is really silly.... the mMedia here will be replaced
@@ -266,6 +272,8 @@ ImportRule::ImportRule(const ImportRule& aCopy)
   : Rule(aCopy)
   , mURLSpec(aCopy.mURLSpec)
   , mLayerName(aCopy.mLayerName)
+  , mLayerPath(aCopy.mLayerPath)
+  , mIsAnonymousLayer(aCopy.mIsAnonymousLayer)
 {
   // Whether or not an @import rule has a null sheet is a permanent
   // property of that @import rule, since it is null only if the target
@@ -375,6 +383,13 @@ ImportRule::GetCssTextImpl(nsAString& aCssText) const
   aCssText.AssignLiteral("@import url(");
   nsStyleUtil::AppendEscapedCSSString(mURLSpec, aCssText);
   aCssText.Append(')');
+  if (mIsAnonymousLayer) {
+    aCssText.AppendLiteral(" layer");
+  } else if (!mLayerName.IsEmpty()) {
+    aCssText.AppendLiteral(" layer(");
+    aCssText.Append(mLayerName);
+    aCssText.Append(')');
+  }
   if (mMedia) {
     nsAutoString mediaText;
     mMedia->GetText(mediaText);
@@ -418,10 +433,20 @@ ImportRule::GetStyleSheet(nsIDOMCSSStyleSheet * *aStyleSheet)
 }
 
 NS_IMETHODIMP
-ImportRule::GetLayerName(nsAString & aLayerName)
+ImportRule::GetLayerName(nsAString& aLayerName)
 {
-  aLayerName = mLayerName;
+  if (!mIsAnonymousLayer && mLayerName.IsEmpty()) {
+    SetDOMStringToNull(aLayerName);
+  } else {
+    aLayerName = mLayerName;
+  }
   return NS_OK;
+}
+
+void
+ImportRule::GetLayerPath(nsTArray<nsString>& aResult)
+{
+  aResult = mLayerPath;
 }
 
 /* virtual */ size_t
@@ -436,6 +461,19 @@ ImportRule::SizeOfIncludingThis(MallocSizeOf aMallocSizeOf) const
   // The following members are not measured:
   // - mMedia, because it is measured via CSSStyleSheet::mMedia
   // - mChildSheet, because it is measured via CSSStyleSheetInner::mSheets
+}
+
+void
+MediaRule::GetConditions(nsTArray<dom::CSSContainerCondition>& aConditions) const
+{
+  aConditions.SetCapacity(mConditions.Length());
+  for (const nsContainerConditionPair& pair : mConditions) {
+    dom::CSSContainerCondition* condition = aConditions.AppendElement();
+    nsStyleUtil::AppendEscapedCSSIdent(pair.mName, condition->mName);
+    if (pair.mCondition) {
+      pair.mCondition->AppendToString(condition->mQuery);
+    }
+  }
 }
 
 /* virtual */ JSObject*
@@ -737,11 +775,14 @@ ConditionRule::~ConditionRule()
 //
 MediaRule::MediaRule(uint32_t aLineNumber, uint32_t aColumnNumber)
   : ConditionRule(aLineNumber, aColumnNumber)
+  , mIsContainerQuery(false)
 {
 }
 
 MediaRule::MediaRule(const MediaRule& aCopy)
   : ConditionRule(aCopy)
+  , mConditions(aCopy.mConditions)
+  , mIsContainerQuery(aCopy.mIsContainerQuery)
 {
   if (aCopy.mMedia) {
     mMedia = aCopy.mMedia->Clone();
@@ -812,7 +853,7 @@ MediaRule::List(FILE* out, int32_t aIndent) const
 /* virtual */ int32_t
 MediaRule::GetType() const
 {
-  return Rule::MEDIA_RULE;
+  return mIsContainerQuery ? Rule::CONTAINER_RULE : Rule::MEDIA_RULE;
 }
 
 /* virtual */ already_AddRefed<Rule>
@@ -834,7 +875,8 @@ MediaRule::SetMedia(nsMediaList* aMedia)
 uint16_t
 MediaRule::Type() const
 {
-  return nsIDOMCSSRule::MEDIA_RULE;
+  return mIsContainerQuery ? nsIDOMCSSRule::CONTAINER_RULE
+                           : nsIDOMCSSRule::MEDIA_RULE;
 }
 
 nsMediaList*
@@ -848,7 +890,12 @@ MediaRule::Media() const
 void
 MediaRule::GetCssTextImpl(nsAString& aCssText) const
 {
-  aCssText.AssignLiteral("@media ");
+  if (mIsContainerQuery) {
+    aCssText.AssignLiteral("@container ");
+    AppendConditionText(aCssText);
+  } else {
+    aCssText.AssignLiteral("@media ");
+  }
   AppendConditionText(aCssText);
   GroupRule::AppendRulesToCssText(aCssText);
 }
@@ -893,6 +940,61 @@ void
 MediaRule::SetConditionText(const nsAString& aConditionText,
                             ErrorResult& aRv)
 {
+  if (mIsContainerQuery) {
+    CSSStyleSheet* sheet = GetStyleSheet();
+    if (!sheet) {
+      aRv.Throw(NS_ERROR_FAILURE);
+      return;
+    }
+    nsIDocument* doc = GetDocument();
+    RefPtr<css::Loader> loader;
+    if (doc) {
+      loader = doc->CSSLoader();
+    }
+    nsCSSParser parser(loader, sheet);
+
+    // StyleRule lives inside the Inner, so it is unsafe to call WillDirty if
+    // the sheet does not already have a unique Inner.
+    sheet->AssertHasUniqueInner();
+    sheet->WillDirty();
+
+    nsTArray<nsContainerConditionPair> conditions;
+    if (!parser.ParseContainerConditions(aConditionText, &conditions)) {
+      // On a parse error keep the old conditions, as media lists do.
+      return;
+    }
+    mConditions = conditions;
+
+    // Conditions accumulate down the group hierarchy, so replacing an inner
+    // rule's conditionText has to restamp the outer levels with it or they are
+    // dropped.  Only @container ancestors are collected: an @media or
+    // @supports that did not match never reached the cascade, and one that did
+    // is filtered there rather than per element.
+    nsContainerConditionSet ancestors;
+    for (Rule* r = GetParentRule(); r; r = r->GetParentRule()) {
+      if (r->GetType() == css::Rule::CONTAINER_RULE) {
+        ancestors.AppendElement(
+            static_cast<MediaRule*>(r)->GetContainerConditions());
+      }
+    }
+
+    ContainerStampData stamp;
+    // Collected innermost first; the chain reads outer first.
+    for (size_t i = ancestors.Length(); i > 0; --i) {
+      stamp.mConditions.AppendElement(ancestors[i - 1]);
+    }
+    stamp.mConditions.AppendElement(conditions);
+    EnumerateRulesForwards(StampContainerCondition, &stamp);
+
+    sheet->DidDirty();
+    if (doc) {
+      mozAutoDocUpdate updateBatch(doc, UPDATE_STYLE, true);
+      doc->StyleRuleChanged(sheet, this);
+    }
+    return;
+  }
+
+
   if (!mMedia) {
     RefPtr<nsMediaList> media = new nsMediaList();
     media->SetStyleSheet(GetStyleSheet());
@@ -925,6 +1027,11 @@ MediaRule::GetMedia(nsIDOMMediaList* *aMedia)
 MediaRule::UseForPresentation(nsPresContext* aPresContext,
                                    nsMediaQueryResultCacheKey& aKey)
 {
+  if (mIsContainerQuery) {
+    // Container conditions are resolved per element at match time, so the
+    // rule must stay in the cascade regardless of the viewport.
+    return true;
+  }
   if (mMedia) {
     return mMedia->Matches(aPresContext, &aKey);
   }
@@ -936,6 +1043,12 @@ MediaRule::SizeOfIncludingThis(MallocSizeOf aMallocSizeOf) const
 {
   size_t n = aMallocSizeOf(this);
   n += GroupRule::SizeOfExcludingThis(aMallocSizeOf);
+  n += mConditions.ShallowSizeOfExcludingThis(aMallocSizeOf);
+  for (const nsContainerConditionPair& pair : mConditions) {
+    if (pair.mCondition) {
+      n += pair.mCondition->SizeOfIncludingThis(aMallocSizeOf);
+    }
+  }
 
   // Measurement of the following members may be added later if DMD finds it is
   // worthwhile:
@@ -944,20 +1057,87 @@ MediaRule::SizeOfIncludingThis(MallocSizeOf aMallocSizeOf) const
   return n;
 }
 
+void
+MediaRule::GetContainerName(nsString& aResult) const
+{
+  aResult.Truncate();
+  // The rule-level name is only meaningful for a single condition.
+  if (mConditions.Length() == 1 && !mConditions[0].mName.IsEmpty()) {
+    nsStyleUtil::AppendEscapedCSSIdent(mConditions[0].mName, aResult);
+  }
+}
+
+void
+MediaRule::GetContainerQuery(nsString& aResult) const
+{
+  aResult.Truncate();
+  if (mConditions.Length() == 1 && mConditions[0].mCondition) {
+    mConditions[0].mCondition->AppendToString(aResult);
+  }
+}
+
 /* virtual */ JSObject*
 MediaRule::WrapObject(JSContext* aCx, JS::Handle<JSObject*> aGivenProto)
 {
+  if (mIsContainerQuery) {
+    return CSSContainerRuleBinding::Wrap(aCx, this, aGivenProto);
+  }
   return CSSMediaRuleBinding::Wrap(aCx, this, aGivenProto);
 }
 
 void
 MediaRule::AppendConditionText(nsAString& aOutput) const
 {
+  if (mIsContainerQuery) {
+    for (uint32_t i = 0; i < mConditions.Length(); ++i) {
+      if (i > 0) {
+        aOutput.AppendLiteral(", ");
+      }
+      if (!mConditions[i].mName.IsEmpty()) {
+        nsStyleUtil::AppendEscapedCSSIdent(mConditions[i].mName, aOutput);
+        if (mConditions[i].mCondition) {
+          aOutput.Append(' ');
+        }
+      }
+      if (mConditions[i].mCondition) {
+        mConditions[i].mCondition->AppendToString(aOutput);
+      }
+    }
+    return;
+  }
   if (mMedia) {
     nsAutoString mediaText;
     mMedia->GetText(mediaText);
     aOutput.Append(mediaText);
   }
+}
+
+bool
+StampContainerCondition(css::Rule* aRule, void* aData)
+{
+  ContainerStampData* data = static_cast<ContainerStampData*>(aData);
+  int32_t type = aRule->GetType();
+  if (css::Rule::STYLE_RULE == type) {
+    static_cast<css::StyleRule*>(aRule)->SetContainerConditions(
+        data->mConditions);
+    return true;
+  }
+  if (css::Rule::CONTAINER_RULE == type) {
+    // Nesting is a conjunction, so the inner alternatives go on their own
+    // level instead of replacing the outer ones.
+    auto* container = static_cast<css::MediaRule*>(aRule);
+    data->mConditions.AppendElement(container->GetContainerConditions());
+    const bool ok = static_cast<css::GroupRule*>(aRule)->EnumerateRulesForwards(
+        StampContainerCondition, aData);
+    data->mConditions.TruncateLength(data->mConditions.Length() - 1);
+    return ok;
+  }
+  if (css::Rule::MEDIA_RULE == type ||
+      css::Rule::SUPPORTS_RULE == type || css::Rule::LAYER_BLOCK_RULE == type) {
+    return static_cast<css::GroupRule*>(aRule)->EnumerateRulesForwards(
+        StampContainerCondition, aData);
+  }
+  return true;
 }
 
 DocumentRule::DocumentRule(uint32_t aLineNumber, uint32_t aColumnNumber)
@@ -3582,8 +3762,11 @@ CSSLayerBlockRule::Type() const
 void
 CSSLayerBlockRule::GetCssTextImpl(nsAString& aCssText) const
 {
-  aCssText.AssignLiteral("@layer ");
-  aCssText.Append(mName);
+  aCssText.AssignLiteral("@layer");
+  if (!mName.IsEmpty()) {
+    aCssText.Append(' ');
+    aCssText.Append(mName);
+  }
   css::GroupRule::AppendRulesToCssText(aCssText);
 }
 

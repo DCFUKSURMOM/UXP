@@ -21,6 +21,7 @@
 #include "nsCSSPseudoElements.h"
 #include "nsIStyleRule.h"
 #include "nsICSSStyleRuleDOMWrapper.h"
+#include "nsContainerCondition.h"
 
 // Right now, there are four operators:
 //   ' ', the descendant combinator, is greedy
@@ -377,6 +378,14 @@ public:
 
   void SetDeclaration(Declaration* aDecl);
 
+  // Set when this rule came out of an @container block.  Empty means
+  // unconditional; a group with no condition only requires the container.
+  const nsContainerConditionSet& GetContainerConditions() const
+  {
+    return mContainerConditions;
+  }
+  void SetContainerConditions(const nsContainerConditionSet& aConditions);
+
   virtual int32_t GetType() const override;
   using Rule::GetType;
 
@@ -396,8 +405,10 @@ private:
   void DropReferences();
 
 private:
-  nsCSSSelectorList*      mSelector; // null for style attribute
-  RefPtr<Declaration>     mDeclaration;
+  nsCSSSelectorList*           mSelector; // null for style attribute
+  RefPtr<Declaration>          mDeclaration;
+
+  nsContainerConditionSet mContainerConditions;
 
   // We own it, and it aggregates its refcount with us.
   UniquePtr<DOMCSSDeclarationImpl> mDOMDeclaration;

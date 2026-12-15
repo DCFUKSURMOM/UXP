@@ -441,6 +441,7 @@ private:
 
   /* Visibility properties */
   already_AddRefed<CSSValue> DoGetColorAdjust();
+  already_AddRefed<CSSValue> DoGetColorScheme();
   already_AddRefed<CSSValue> DoGetOpacity();
   already_AddRefed<CSSValue> DoGetPointerEvents();
   already_AddRefed<CSSValue> DoGetVisibility();
@@ -456,6 +457,9 @@ private:
   already_AddRefed<CSSValue> DoGetFloat();
   already_AddRefed<CSSValue> DoGetDisplay();
   already_AddRefed<CSSValue> DoGetContain();
+  already_AddRefed<CSSValue> DoGetContainer();
+  already_AddRefed<CSSValue> DoGetContainerType();
+  already_AddRefed<CSSValue> DoGetContainerName();
   already_AddRefed<CSSValue> DoGetPosition();
   already_AddRefed<CSSValue> DoGetClip();
   already_AddRefed<CSSValue> DoGetImageOrientation();

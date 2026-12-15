@@ -2671,6 +2671,7 @@ nsCSSFrameConstructor::ConstructRootFrame()
   // Set up our style rule observer.
   // XXXbz wouldn't this make more sense as part of presshell init?
   styleSet->SetBindingManager(mDocument->BindingManager());
+  styleSet->SetShadowStyleManager(mDocument->ShadowStyleManager());
 
   // --------- BUILD VIEWPORT -----------
   RefPtr<nsStyleContext> viewportPseudoStyle =
@@ -3588,7 +3589,8 @@ nsCSSFrameConstructor::FindHTMLData(Element* aElement,
     SIMPLE_TAG_CREATE(audio, NS_NewHTMLVideoFrame),
     SIMPLE_TAG_CREATE(progress, NS_NewProgressFrame),
     SIMPLE_TAG_CREATE(meter, NS_NewMeterFrame),
-    COMPLEX_TAG_CREATE(details, &nsCSSFrameConstructor::ConstructDetailsFrame)
+    COMPLEX_TAG_CREATE(details, &nsCSSFrameConstructor::ConstructDetailsFrame),
+    { &nsGkAtoms::area, SUPPRESS_FCDATA() }
   };
 
   return FindDataByTag(aTag, aElement, aStyleContext, sHTMLData,
@@ -3785,17 +3787,20 @@ nsCSSFrameConstructor::ConstructFrameFromItemInternal(FrameConstructionItem& aIt
 
   // Push display:contents ancestors.
   AutoDisplayContentsAncestorPusher adcp(aState.mTreeMatchContext,
-                                         aState.mPresContext, parent);
+                                         aState.mPresContext, content);
 
   // Get the parent of the content and check if it is a XBL children element.
   // Push the children element as an ancestor here because it does
   // not have a frame and would not otherwise be pushed as an ancestor. It is
   // necessary to do so in order to correctly handle style resolution on
-  // descendants.  (If !adcp.IsEmpty() then it was already pushed by
-  // AutoDisplayContentsAncestorPusher above.)
+  // descendants.  Skip it only if AutoDisplayContentsAncestorPusher above
+  // already pushed it, i.e. if it is itself display:contents.  A display:
+  // contents ancestor further up is not enough, since the pusher walks past
+  // such ancestors.
   TreeMatchContext::AutoAncestorPusher
     insertionPointPusher(aState.mTreeMatchContext);
-  if (adcp.IsEmpty() && parent && parent->IsActiveChildrenElement()) {
+  if (parent && parent->IsActiveChildrenElement() &&
+      !GetDisplayContentsStyleFor(parent)) {
     if (aState.mTreeMatchContext.mAncestorFilter.HasFilter()) {
       insertionPointPusher.PushAncestorAndStyleScope(parent);
     } else {
@@ -4084,11 +4089,11 @@ static void
 SetFlagsOnSubtree(nsIContent *aNode, uintptr_t aFlagsToSet)
 {
 #ifdef DEBUG
-  // Make sure that the node passed to us doesn't have any XBL children
+  // Make sure that the node passed to us doesn't have any anonymous children
   {
     FlattenedChildIterator iter(aNode);
-    NS_ASSERTION(!iter.XBLInvolved() || !iter.GetNextChild(),
-                 "The node should not have any XBL children");
+    NS_ASSERTION(!iter.UsesFlattenedTree() || !iter.GetNextChild(),
+                 "The node should not have any anonymous children");
   }
 #endif
 
@@ -4875,6 +4880,8 @@ nsCSSFrameConstructor::ConstructNonScrollableBlockWithConstructor(
   if ((aDisplay->IsAbsolutelyPositionedStyle() ||
        aDisplay->IsFloatingStyle() ||
        StyleDisplay::InlineBlock == aDisplay->mDisplay ||
+       (aDisplay->IsContainLayoutEffective() &&
+        StyleDisplay::Inline != aDisplay->mDisplay) ||
        clipPaginatedOverflow) &&
       !aParentFrame->IsSVGText()) {
     flags = NS_BLOCK_FORMATTING_CONTEXT_STATE_BITS;
@@ -5898,7 +5905,7 @@ nsCSSFrameConstructor::AddFrameConstructionItemsInternal(nsFrameConstructorState
                                   aSuppressWhiteSpaceOptimizations,
                                   aParentFrame, aAnonChildren, aItems);
     }
-    aItems.SetParentHasNoXBLChildren(!iter.XBLInvolved());
+    aItems.SetParentHasNoAnonChildren(!iter.UsesFlattenedTree());
 
     CreateGeneratedContentItem(aState, aParentFrame, aContent, styleContext,
                                CSSPseudoElementType::after, aItems);
@@ -6107,7 +6114,7 @@ nsCSSFrameConstructor::ConstructFramesFromItem(nsFrameConstructorState& aState,
     // measure the white space glyphs due to x/y/dx/dy attributes.
     if (AtLineBoundary(aIter) &&
         !styleContext->StyleText()->WhiteSpaceOrNewlineIsSignificant() &&
-        aIter.List()->ParentHasNoXBLChildren() &&
+        aIter.List()->ParentHasNoAnonChildren() &&
         !(aState.mAdditionalStateBits & NS_FRAME_GENERATED_CONTENT) &&
         (item.mFCData->mBits & FCDATA_IS_LINE_PARTICIPANT) &&
         !(item.mFCData->mBits & FCDATA_IS_SVG_TEXT) &&
@@ -6690,7 +6697,7 @@ nsCSSFrameConstructor::GetInsertionPrevSibling(InsertionPoint* aInsertion,
   // XBL insertion point is involved, we'll need to use _that_ to find
   // the preceding frame.
   FlattenedChildIterator iter(aInsertion->mContainer);
-  bool xblCase = iter.XBLInvolved() ||
+  bool xblCase = iter.UsesFlattenedTree() ||
          aInsertion->mParentFrame->GetContent() != aInsertion->mContainer;
   if (xblCase || !aChild->IsRootOfAnonymousSubtree()) {
     // The check for IsRootOfAnonymousSubtree() is because editor is
@@ -7370,11 +7377,11 @@ nsCSSFrameConstructor::ContentAppended(nsIContent*       aContainer,
   nsIAtom* frameType = parentFrame->GetType();
 
   FlattenedChildIterator iter(aContainer);
-  const bool haveNoXBLChildren = !iter.XBLInvolved() || !iter.GetNextChild();
+  const bool haveNoAnonChildren = !iter.UsesFlattenedTree() || !iter.GetNextChild();
   FrameConstructionItemList items;
   if (aFirstNewContent->GetPreviousSibling() &&
       GetParentType(frameType) == eTypeBlock &&
-      haveNoXBLChildren) {
+      haveNoAnonChildren) {
     // If there's a text node in the normal content list just before the new
     // items, and it has no frame, make a frame construction item for it. If it
     // doesn't need a frame, ConstructFramesFromItemList below won't give it
@@ -7426,7 +7433,7 @@ nsCSSFrameConstructor::ContentAppended(nsIContent*       aContainer,
   }
   // To suppress whitespace-only text frames, we have to verify that
   // our container's DOM child list matches its flattened tree child list.
-  items.SetParentHasNoXBLChildren(haveNoXBLChildren);
+  items.SetParentHasNoAnonChildren(haveNoAnonChildren);
 
   nsFrameItems frameItems;
   ConstructFramesFromItemList(state, items, parentFrame, frameItems);
@@ -7894,9 +7901,9 @@ nsCSSFrameConstructor::ContentRangeInserted(nsIContent*            aContainer,
   FrameConstructionItemList items;
   ParentType parentType = GetParentType(frameType);
   FlattenedChildIterator iter(aContainer);
-  bool haveNoXBLChildren = (!iter.XBLInvolved() || !iter.GetNextChild());
+  bool haveNoAnonChildren = (!iter.UsesFlattenedTree() || !iter.GetNextChild());
   if (aStartChild->GetPreviousSibling() &&
-      parentType == eTypeBlock && haveNoXBLChildren) {
+      parentType == eTypeBlock && haveNoAnonChildren) {
     // If there's a text node in the normal content list just before the
     // new nodes, and it has no frame, make a frame construction item for
     // it, because it might need a frame now.  No need to do this if our
@@ -7918,7 +7925,7 @@ nsCSSFrameConstructor::ContentRangeInserted(nsIContent*            aContainer,
     }
   }
 
-  if (aEndChild && parentType == eTypeBlock && haveNoXBLChildren) {
+  if (aEndChild && parentType == eTypeBlock && haveNoAnonChildren) {
     // If there's a text node in the normal content list just after the
     // new nodes, and it has no frame, make a frame construction item for
     // it, because it might need a frame now.  No need to do this if our
@@ -9782,8 +9789,8 @@ nsCSSFrameConstructor::CreateNeededAnonFlexOrGridItems(
     newItem->mChildItems.SetLineBoundaryAtEnd(true);
     // The parent of the items in aItems is also the parent of the items
     // in mChildItems
-    newItem->mChildItems.SetParentHasNoXBLChildren(
-      aItems.ParentHasNoXBLChildren());
+    newItem->mChildItems.SetParentHasNoAnonChildren(
+      aItems.ParentHasNoAnonChildren());
 
     // Eat up all items between |iter| and |endIter| and put them in our
     // wrapper. This advances |iter| to point to |endIter|.
@@ -10289,8 +10296,8 @@ nsCSSFrameConstructor::WrapItemsInPseudoParent(nsIContent* aParentContent,
   }
   // The parent of the items in aItems is also the parent of the items
   // in mChildItems
-  newItem->mChildItems.SetParentHasNoXBLChildren(
-      aIter.List()->ParentHasNoXBLChildren());
+  newItem->mChildItems.SetParentHasNoAnonChildren(
+      aIter.List()->ParentHasNoAnonChildren());
 
   // Eat up all items between |aIter| and |aEndIter| and put them in our
   // wrapper Advances |aIter| to point to |aEndIter|.
@@ -10335,7 +10342,7 @@ void nsCSSFrameConstructor::CreateNeededPseudoSiblings(
                               pseudoStyle,
                               true, nullptr);
   newItem->mIsAllInline = true;
-  newItem->mChildItems.SetParentHasNoXBLChildren(true);
+  newItem->mChildItems.SetParentHasNoAnonChildren(true);
   iter.InsertItem(newItem);
 }
 
@@ -10671,14 +10678,23 @@ nsCSSFrameConstructor::ProcessChildren(nsFrameConstructorState& aState,
       insertion.mContainer = aContent;
       nsIContent* parent = child->GetParent();
       MOZ_ASSERT(parent, "Parent must be non-null because we are iterating children.");
+      // The ancestor to push is the DOM parent, which is the <xbl:children>
+      // insertion point for default content, and is frameless.  The one case
+      // where the DOM parent is not the right node is a top-level child of a
+      // shadow tree, whose DOM parent is the ShadowRoot; there the composed
+      // parent is the host, and that is the ancestor the matcher walks.
+      nsIContent* pushee = parent;
+      if (!pushee->IsElement()) {
+        pushee = child->GetFlattenedTreeParent();
+      }
       TreeMatchContext::AutoAncestorPusher ancestorPusher(aState.mTreeMatchContext);
-      if (parent != aContent && parent->IsElement()) {
+      if (pushee && pushee != aContent && pushee->IsElement()) {
         insertion.mContainer = child->GetFlattenedTreeParent();
         MOZ_ASSERT(insertion.mContainer == GetInsertionPoint(parent, child).mContainer);
         if (aState.mTreeMatchContext.mAncestorFilter.HasFilter()) {
-          ancestorPusher.PushAncestorAndStyleScope(parent->AsElement());
+           ancestorPusher.PushAncestorAndStyleScope(pushee->AsElement());
         } else {
-          ancestorPusher.PushStyleScope(parent->AsElement());
+          ancestorPusher.PushStyleScope(pushee->AsElement());
         }
       }
 
@@ -10686,13 +10702,13 @@ nsCSSFrameConstructor::ProcessChildren(nsFrameConstructorState& aState,
       // restyles, so removing restyle flags here is safe.
       child->UnsetRestyleFlags();
       if (addChildItems) {
-        AddFrameConstructionItems(aState, child, iter.XBLInvolved(), insertion,
+        AddFrameConstructionItems(aState, child, iter.UsesFlattenedTree(), insertion,
                                   itemsToConstruct);
       } else {
         ClearLazyBits(child, child->GetNextSibling());
       }
     }
-    itemsToConstruct.SetParentHasNoXBLChildren(!iter.XBLInvolved());
+    itemsToConstruct.SetParentHasNoAnonChildren(!iter.UsesFlattenedTree());
 
     if (aCanHaveGeneratedContent) {
       // Probe for generated content after
@@ -11854,7 +11870,7 @@ nsCSSFrameConstructor::BuildInlineChildItems(nsFrameConstructorState& aState,
       AddFrameConstructionItemsInternal(aState, content, nullptr,
                                         content->NodeInfo()->NameAtom(),
                                         content->GetNameSpaceID(),
-                                        iter.XBLInvolved(), childContext,
+                                        iter.UsesFlattenedTree(), childContext,
                                         flags, nullptr,
                                         aParentItem.mChildItems);
     }

@@ -3863,7 +3863,12 @@ ContentContribution(const GridItemInfo&       aGridItem,
     // The next two variables are MinSizeClamp values in the child's axes.
     nscoord iMinSizeClamp = NS_MAXSIZE;
     nscoord bMinSizeClamp = NS_MAXSIZE;
-    LogicalSize cbSize(childWM, 0, 0);
+    // Seed the CB size from the percentage basis (which is in the child's
+    // writing mode) so a percentage block-size inside the child is not
+    // resolved against a bogus zero basis. The block component stays
+    // indefinite, matching the unconstrained available block-size above.
+    MOZ_ASSERT(aPercentageBasis.isSome());
+    LogicalSize cbSize = *aPercentageBasis;
     if (aState.mCols.mCanResolveLineRangeSize) {
       nscoord sz = aState.mCols.ResolveSize(aGridItem.mArea.mCols);
       if (isOrthogonal) {
@@ -4046,6 +4051,23 @@ nsGridContainerFrame::Tracks::CalculateSizes(
   InitializeItemBaselines(aState, aGridItems);
   ResolveIntrinsicSize(aState, aGridItems, aFunctions, aRange, percentageBasis,
                        aConstraint);
+  // An 'auto' maximum track sizing function is limited by the grid
+  // container's definite size in this axis, per css-grid §12.5.1.  Without
+  // this, an item whose min-content contribution exceeds the available space
+  // pins the track at max-content and it can never shrink back, since
+  // DistributeFreeSpace only ever grows tracks.
+  if (aConstraint != SizingConstraint::eMinContent &&
+      aContentBoxSize != NS_UNCONSTRAINEDSIZE) {
+    for (TrackSize& sz : mSizes) {
+      if (sz.mState & TrackSize::eAutoMaxSizing) {
+        sz.mBase = std::min(sz.mBase, aContentBoxSize);
+        sz.mLimit = std::min(sz.mLimit, aContentBoxSize);
+        if (sz.mLimit < sz.mBase) {
+          sz.mLimit = sz.mBase;
+        }
+      }
+    }
+  }
   if (aConstraint != SizingConstraint::eMinContent) {
     nscoord freeSpace = aContentBoxSize;
     if (freeSpace != NS_UNCONSTRAINEDSIZE) {

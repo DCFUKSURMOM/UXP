@@ -480,6 +480,21 @@ nsCSSRuleProcessor::ClearGroup()
   return NS_OK;
 }
 
+static MOZ_ALWAYS_INLINE CascadeLayer*
+CreateOrGetCascadeLayerForSheet(css::ImportRule* aImportRule,
+                                CascadeLayer* aCurrentLayer)
+{
+  nsString name;
+  aImportRule->GetLayerName(name);
+  if (name.IsVoid()) {
+    return aCurrentLayer;
+  } else if (name.IsEmpty()) {
+    return aCurrentLayer->CreateAnonymousChildLayer();
+  }
+  nsTArray<nsString> path;
+  aImportRule->GetLayerPath(path);
+  return aCurrentLayer->CreateNamedChildLayer(path);
+}
 
 /**
  * Recursively traverses rules in order to:
@@ -501,8 +516,8 @@ GatherDocRuleEnumFunc(css::Rule* aRule, void* aData)
              "should only call GatherDocRuleEnumFunc if "
              "mMustGatherDocumentRules is true");
 
-  if (css::Rule::MEDIA_RULE == type || css::Rule::SUPPORTS_RULE == type ||
-      css::Rule::LAYER_BLOCK_RULE == type) {
+  if (css::Rule::MEDIA_RULE == type || css::Rule::CONTAINER_RULE == type ||
+      css::Rule::SUPPORTS_RULE == type || css::Rule::LAYER_BLOCK_RULE == type) {
     css::GroupRule* groupRule = static_cast<css::GroupRule*>(aRule);
     if (!groupRule->EnumerateRulesForwards(GatherDocRuleEnumFunc, aData)) {
       return false;
@@ -564,6 +579,7 @@ CascadeRuleEnumFunc(css::Rule* aRule, void* aData)
       return false;
     }
   } else if (css::Rule::MEDIA_RULE == type ||
+             css::Rule::CONTAINER_RULE == type ||
              css::Rule::SUPPORTS_RULE == type) {
     css::GroupRule* groupRule = static_cast<css::GroupRule*>(aRule);
     const bool use = groupRule->UseForPresentation(layer->mPresContext,
@@ -651,9 +667,14 @@ CascadeRuleEnumFunc(css::Rule* aRule, void* aData)
   } else if (css::Rule::IMPORT_RULE == type &&
              nsCSSRuleUtils::LoadImportedSheetsInOrderEnabled()) {
     css::ImportRule* importRule = static_cast<css::ImportRule*>(aRule);
-    StyleSheet* sheet = importRule->GetStyleSheet();
-    if (sheet) {
-      nsCSSRuleProcessor::CascadeSheet(sheet->AsConcrete(), layer);
+    nsMediaList* media = importRule->Media();
+    if (!media || media->Matches(layer->mPresContext, &layer->mCacheKey)) {
+      CascadeLayer* importLayer =
+        CreateOrGetCascadeLayerForSheet(importRule, layer);
+      StyleSheet* sheet = importRule->GetStyleSheet();
+      if (sheet) {
+        nsCSSRuleProcessor::CascadeSheet(sheet->AsConcrete(), importLayer);
+      }
     }
   }
   return true;
@@ -669,14 +690,17 @@ nsCSSRuleProcessor::CascadeSheet(CSSStyleSheet* aSheet, CascadeLayer* aLayer)
     if (!nsCSSRuleUtils::LoadImportedSheetsInOrderEnabled()) {
       CSSStyleSheet* child = aSheet->mInner->mFirstChild;
       while (child) {
-        CascadeSheet(child, aLayer);
+        css::ImportRule* importRule = child->GetOwnerRule();
+        CascadeSheet(child,
+                     CreateOrGetCascadeLayerForSheet(importRule, aLayer));
         child = child->mNext;
       }
     }
 
     if (!aSheet->mInner->mOrderedRules.EnumerateForwards(CascadeRuleEnumFunc,
-                                                         aLayer))
+                                                         aLayer)) {
       return false;
+    }
   }
   return true;
 }

@@ -398,7 +398,10 @@ pref("media.wmf.disable-d3d11-for-dlls", "igd11dxva64.dll: 20.19.15.4463, 20.19.
 pref("media.wmf.disable-d3d9-for-dlls", "igdumd64.dll: 8.15.10.2189, 8.15.10.2119, 8.15.10.2104, 8.15.10.2102, 8.771.1.0; atiumd64.dll: 7.14.10.833, 7.14.10.867, 7.14.10.885, 7.14.10.903, 7.14.10.911, 8.14.10.768, 9.14.10.1001, 9.14.10.1017, 9.14.10.1080, 9.14.10.1128, 9.14.10.1162, 9.14.10.1171, 9.14.10.1183, 9.14.10.1197, 9.14.10.945, 9.14.10.972, 9.14.10.984, 9.14.10.996");
 #endif
 #if defined(MOZ_FFMPEG)
-#if defined(XP_MACOSX)
+// Whether to enable loading outside FFmpeg libraries
+#if defined(XP_WIN) && !defined(HAVE_64BIT_BUILD)
+// There is no installer in 32-bit x86 Windows, and some recent builds of
+// FFmpeg 8.1.3 are crashing the application, so disable by default.
 pref("media.ffmpeg.enabled", false);
 #else
 pref("media.ffmpeg.enabled", true);
@@ -420,8 +423,7 @@ pref("media.opus.enabled", true);
 pref("media.wave.enabled", true);
 pref("media.webm.enabled", true);
 #ifdef MOZ_APPLEMEDIA
-pref("media.apple.mp3.enabled", true);
-pref("media.apple.mp4.enabled", true);
+pref("media.apple.enabled", true);
 #endif
 
 #ifdef MOZ_GMP
@@ -1313,9 +1315,6 @@ pref("javascript.options.dynamicImport", true);
 
 // Streams API
 pref("javascript.options.streams", true);
-
-// WeakRefs API
-pref("javascript.options.weakrefs", true);
 
 // advanced prefs
 pref("advanced.mailftp",                    false);
@@ -2625,7 +2624,7 @@ pref("layout.css.overflow-clip-box.enabled", false);
 pref("layout.css.grid-template-subgrid-value.enabled", false);
 
 // Is support for CSS contain enabled?
-pref("layout.css.contain.enabled", false);
+pref("layout.css.contain.enabled", true);
 
 // Is support for CSS display:flow-root enabled?
 pref("layout.css.display-flow-root.enabled", true);
@@ -2678,6 +2677,9 @@ pref("layout.css.resizeobserver.enabled", true);
 
 // Is support for cascade layers enabled?
 pref("layout.css.cascade-layers.enabled", true);
+
+// Is support for containers queries enabled?
+pref("layout.css.container-queries.enabled", true);
 
 // Is support for basic CSS nesting lowering enabled?
 pref("layout.css.nesting.enabled", true);

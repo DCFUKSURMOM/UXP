@@ -390,7 +390,9 @@ RestyleManager::RestyleForHasPseudoClassChange(nsINode* aNode,
                                               nsIAtom* aAttribute,
                                               const nsAttrValue* aNewClasses,
                                               bool aCompareClasses,
-                                              bool aIsTextChange)
+                                              bool aIsTextChange,
+                                              nsIContent* aChangedContent,
+                                              bool aFollowingSiblings)
 {
   MOZ_ASSERT(!aAttribute || aNode->IsElement());
   if (!aNode->OwnerDoc()->GetProperty(nsGkAtoms::hasSelectorDependency)) {
@@ -406,20 +408,27 @@ RestyleManager::RestyleForHasPseudoClassChange(nsINode* aNode,
     PostRestyleEvent(aAnchor, hint, nsChangeHint(0));
   };
 
+  // Keep track of the child below each ancestor that contains the mutation.
+  // This matters for sibling :has() selectors: a class/state change deep
+  // inside a sibling can only affect anchors before that containing child.
+  nsINode* mutationChild = nullptr;
   for (nsINode* node = aNode; node; node = node->GetParentNode()) {
     auto* dependency = static_cast<Dependency*>(
       node->GetProperty(nsGkAtoms::hasSelectorDependency));
     if (!dependency) {
+      mutationChild = node;
       continue;
     }
     if (node->IsElement() && dependency->MightDependOnChange(
           node->AsElement(), aNode, aStateMask, aAttribute, aNewClasses,
-          aCompareClasses, false, false, aIsTextChange)) {
+          aCompareClasses, false, false, aIsTextChange,
+          aChangedContent, aFollowingSiblings)) {
       restyleAnchor(node->AsElement(), dependency);
     }
     if (!dependency->MightAffectSiblingAnchor(
           node, aNode, aStateMask, aAttribute, aNewClasses, aCompareClasses,
           aIsTextChange)) {
+      mutationChild = node;
       continue;
     }
     // The parent is an index of sibling anchors, not itself an anchor. Keep
@@ -428,7 +437,7 @@ RestyleManager::RestyleForHasPseudoClassChange(nsINode* aNode,
     bool nodeIsFollowingSibling = true;
     for (nsIContent* child = node->GetFirstChild(); child;
          child = child->GetNextSibling()) {
-      if (child == aNode) {
+      if (child == mutationChild) {
         nodeIsFollowingSibling = false;
       }
       if (!child->IsElement()) {
@@ -442,6 +451,8 @@ RestyleManager::RestyleForHasPseudoClassChange(nsINode* aNode,
         restyleAnchor(child->AsElement(), siblingDependency);
       }
     }
+
+    mutationChild = node;
   }
 }
 
@@ -480,7 +491,7 @@ RestyleManager::RestyleForAppend(nsIContent* aContainer,
     }
   }
   RestyleForHasPseudoClassChange(aContainer, EventStates(), nullptr, nullptr,
-                                false, onlyText);
+                                false, onlyText, aFirstNewContent, true);
 
   if (!aContainer->IsElement()) {
     return;
@@ -574,7 +585,8 @@ RestyleManager::RestyleForInsertOrChange(nsINode* aContainer,
   // Local compounds cannot observe text, but structural pseudo-classes
   // such as :empty must still be invalidated.
   RestyleForHasPseudoClassChange(aContainer, EventStates(), nullptr, nullptr,
-                                false, aChild->IsNodeOfType(nsINode::eTEXT));
+                                false, aChild->IsNodeOfType(nsINode::eTEXT),
+                                aChild);
 
   if (!aContainer->IsElement()) {
     return;
@@ -669,7 +681,8 @@ RestyleManager::ContentRemoved(nsINode* aContainer,
   // Local compounds cannot observe text, but structural pseudo-classes
   // such as :empty must still be invalidated.
   RestyleForHasPseudoClassChange(aContainer, EventStates(), nullptr, nullptr,
-                                false, aOldChild->IsNodeOfType(nsINode::eTEXT));
+                                false, aOldChild->IsNodeOfType(nsINode::eTEXT),
+                                aOldChild);
 
   if (!aContainer->IsElement()) {
     return;
@@ -873,6 +886,8 @@ RestyleManager::ProcessPendingRestyles()
   NS_PRECONDITION(PresContext()->Document(), "No document?  Pshaw!");
   NS_PRECONDITION(!nsContentUtils::IsSafeToRunScript(),
                   "Missing a script blocker!");
+
+  PresContext()->BumpContainerQueryGeneration();
 
   // First do any queued-up frame creation.  (We should really
   // merge this into the rest of the process, though; see bug 827239.)
@@ -2159,7 +2174,7 @@ ElementRestyler::Restyle(nsRestyleHint aRestyleHint)
   mPresContext->RestyledElement();
 
   AutoDisplayContentsAncestorPusher adcp(mTreeMatchContext, mPresContext,
-      mFrame->GetContent() ? mFrame->GetContent()->GetParent() : nullptr);
+      mFrame->GetContent());
 
   AutoSelectorArrayTruncater asat(mSelectorsForDescendants);
 
@@ -3964,16 +3979,25 @@ ElementRestyler::StyleSet() const
 
 AutoDisplayContentsAncestorPusher::AutoDisplayContentsAncestorPusher(
   TreeMatchContext& aTreeMatchContext, nsPresContext* aPresContext,
-  nsIContent* aParent)
+  nsIContent* aContent)
   : mTreeMatchContext(aTreeMatchContext)
   , mPresContext(aPresContext)
 {
-  if (aParent) {
+  if (aContent) {
     nsFrameManager* fm = mPresContext->FrameManager();
-    // Push display:contents mAncestors onto mTreeMatchContext.
-    for (nsIContent* p = aParent; p && fm->GetDisplayContentsStyleFor(p);
-         p = p->GetParent()) {
-      mAncestors.AppendElement(p->AsElement());
+    // Push display:contents mAncestors onto mTreeMatchContext.  Start at the
+    // composed parent: aContent can sit directly under a shadow root, where
+    // GetParent() is the ShadowRoot.  That is not an element and has no
+    // display:contents style of its own, so a walk starting there stops
+    // before pushing anything.  Keep going past nodes that are not
+    // display:contents as well; a contents host need not sit directly under
+    // another contents node, and every contents ancestor skipped here is one
+    // the matcher will assert on.
+    Element* start = aContent->GetParentElementCrossingShadowRoot();
+    for (Element* p = start; p; p = p->GetParentElementCrossingShadowRoot()) {
+      if (fm->GetDisplayContentsStyleFor(p)) {
+        mAncestors.AppendElement(p);
+      }
     }
     bool hasFilter = mTreeMatchContext.mAncestorFilter.HasFilter();
     nsTArray<mozilla::dom::Element*>::size_type i = mAncestors.Length();
