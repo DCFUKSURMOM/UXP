@@ -114,6 +114,10 @@ EXPORTS.jxl += [
 DEFINES["JPEGXL_ENABLE_BOXES"] = "0"
 DEFINES["JPEGXL_ENABLE_TRANSCODE_JPEG"] = "0"
 
+# Disable all PPC targets for Highway 1.4.0
+# The PPC targets were introduced in Highway 1.0.4, and UXP was previously using 1.0.2, so this should be fine
+DEFINES["HWY_DISABLED_TARGETS"] = "0x3800000000000"
+
 FINAL_LIBRARY = "gkmedias"
 
 # We allow warnings for third-party code that can be updated from upstream.
